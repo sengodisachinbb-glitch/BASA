@@ -273,7 +273,7 @@ export function createIntegrationsRouter() {
 
   router.get('/google/library', async (req, res) => {
     const accessToken = await validGoogleAccessToken(req.user.id);
-    if (!accessToken) return res.status(401).json({ error: 'google_not_connected' });
+    if (!accessToken) return res.json({ connected: false, playlists: [], likedVideos: [] });
     try {
       const [plResp, likesResp] = await Promise.all([
         fetch('https://www.googleapis.com/youtube/v3/playlists?part=snippet,contentDetails&mine=true&maxResults=50', {

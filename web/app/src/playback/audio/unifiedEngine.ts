@@ -20,6 +20,7 @@ function isStandardYouTubeId(id: string): boolean {
 }
 
 interface StreamInfoJson {
+  videoAvailable?: boolean;
   videoId: string;
   itag?: number;
   client?: string;
@@ -29,6 +30,10 @@ interface StreamInfoJson {
   sampleRate?: number | null;
   channels?: number;
   loudnessDb?: number | null;
+  title?: string;
+  author?: string;
+  thumbnails?: { url: string; width: number; height: number }[];
+  aspect?: number;
   durationSec?: number | null;
   streamPath?: string;
 }
@@ -262,10 +267,10 @@ export class UnifiedAudioEngine {
     return this.loadDirectMediaUrl(videoId, streamUrl, {
       startSec,
       autoplay,
-      title: '',
-      author: '',
+      title: info?.title ?? '',
+      author: info?.author ?? '',
       durationSec: info?.durationSec ?? 0,
-      thumbnails: [],
+      thumbnails: info?.thumbnails ?? [],
       formatLabel: `${info?.client ?? 'SERVER'} ${info?.itag ?? ''} ${info?.mimeType ?? ''} ${info?.bitrateKbps ?? ''}kbps`.trim(),
       loudnessDb: loudness,
     });
@@ -343,15 +348,21 @@ export class UnifiedAudioEngine {
     }
     const vid = this.currentVideoId;
     if (!vid || !isStandardYouTubeId(vid)) return null;
-    // Allow Promoted Song (ANNA NAGAR FIGURES) and music videos via backend stream when video surface is shown
-    if (vid === ANNA_NAGAR_FIGURES_VIDEO_ID || !vid.startsWith('local:')) {
+    try {
+      const infoResp = await fetch(`/api/ytmusic/stream-info/${encodeURIComponent(vid)}?mode=video`, {
+        credentials: 'include',
+      });
+      if (!infoResp.ok) return null;
+      const info = (await infoResp.json()) as StreamInfoJson;
+      if (info.videoAvailable === false || !info.streamPath) return null;
       return {
         videoId: vid,
-        manifest: `DIRECT_URL:/api/ytmusic/stream/${encodeURIComponent(vid)}?mode=video`,
-        aspect: 16 / 9,
+        manifest: `DIRECT_URL:${info.streamPath}`,
+        aspect: info.aspect || (vid === ANNA_NAGAR_FIGURES_VIDEO_ID ? 16 / 9 : 16 / 9),
       };
+    } catch {
+      return null;
     }
-    return null;
   }
 
   private async stopDirect(): Promise<void> {

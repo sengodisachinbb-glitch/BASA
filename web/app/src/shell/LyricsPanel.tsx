@@ -504,6 +504,9 @@ export function LyricsPanel({ variant = 'panel' }: { variant?: 'panel' | 'full' 
         return;
       }
       setTranslatedLines(res.translations);
+    } catch {
+      setTranslatedLines(null);
+      setTranslateNote('Translation provider unavailable or rate-limited. Original lyrics kept.');
     } finally {
       setTranslating(false);
     }

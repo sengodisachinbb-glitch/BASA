@@ -76,10 +76,10 @@ export function PlayerBar() {
   const toggleSidePanel = useUi((s) => s.toggleSidePanel);
   const setFullScreen = useUi((s) => s.setFullScreen);
   const lyrics = useLyrics();
-  const hasLyrics = !!lyrics.data || sidePanel === 'lyrics';
   const nowPlaying = usePlayer((s) => s.nowPlaying);
   const activeTrack = usePlayer((s) => s.queue[s.index]?.track ?? null);
   const hasTrack = nowPlaying !== null;
+  const hasLyrics = hasTrack && (!!lyrics.data || lyrics.isFetching || sidePanel === 'lyrics' || hasTrack);
   const videoId = nowPlaying?.videoId ?? null;
   const playing = usePlayer((s) => s.status === 'playing' || s.status === 'buffering');
   const hasNext = usePlayer((s) => s.index + 1 < s.queue.length || s.repeat !== 'off' || (s.autoplay && s.index >= 0));

@@ -81,9 +81,14 @@ function pickBestAudioFormat(formats, quality = 'HIGH') {
 }
 
 function pickBestVideoFormat(formats) {
-  const muxedOrVideo = formats.filter((f) => f.has_video && f.has_audio && (f.url || f.signature_cipher || f.cipher));
-  if (muxedOrVideo.length) {
-    return [...muxedOrVideo].sort((a, b) => (b.height || 0) - (a.height || 0))[0];
+  const wide = (f) => !f.width || !f.height || f.width / f.height >= 1.2;
+  const mp4Video = formats.filter(
+    (f) => f.has_video && wide(f) && /mp4/i.test(f.mime_type || '') && (f.url || f.signature_cipher || f.cipher),
+  );
+  const muxed = mp4Video.filter((f) => f.has_audio);
+  const pool = muxed.length ? muxed : mp4Video.length ? mp4Video : formats.filter((f) => f.has_video && wide(f) && (f.url || f.signature_cipher || f.cipher));
+  if (pool.length) {
+    return [...pool].sort((a, b) => Math.abs((b.height || 720) - 720) - Math.abs((a.height || 720) - 720)).reverse()[0];
   }
   return null;
 }
@@ -94,7 +99,7 @@ async function resolveYoutubeMedia(videoId, quality = 'HIGH', mode = 'audio') {
   if (cached && Date.now() - cached.at < CACHE_TTL_MS) return cached;
 
   const yt = await getServerInnertube();
-  const clients = mode === 'video' ? ['WEB', 'MWEB', 'YTMUSIC'] : ['VISIONOS', 'YTMUSIC', 'WEB', 'MWEB'];
+  const clients = mode === 'video' ? ['VISIONOS', 'ANDROID_VR', 'MWEB', 'YTMUSIC', 'WEB'] : ['VISIONOS', 'YTMUSIC', 'WEB', 'MWEB'];
 
   for (const client of clients) {
     try {
@@ -124,8 +129,9 @@ async function resolveYoutubeMedia(videoId, quality = 'HIGH', mode = 'audio') {
         audio_sample_rate: Number(f.audioSampleRate) || null,
         audio_channels: Number(f.audioChannels) || 2,
         content_length: Number(f.contentLength) || null,
-        has_audio: !!f.audioQuality || /audio/i.test(f.mimeType || '') || mode === 'video',
+        has_audio: !!f.audioQuality || /audio/i.test(f.mimeType || ''),
         has_video: !!f.width || /video/i.test(f.mimeType || ''),
+        width: Number(f.width) || 0,
         height: Number(f.height) || 0,
         is_drc: !!f.isDrc,
       }));
@@ -144,6 +150,18 @@ async function resolveYoutubeMedia(videoId, quality = 'HIGH', mode = 'audio') {
       }
       if (!directUrl) continue;
 
+      // For video mode, verify upstream CDN accepts Range requests without 403 before reporting videoAvailable
+      if (mode === 'video') {
+        const probe = await fetch(directUrl, {
+          headers: {
+            Range: 'bytes=0-1',
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          },
+          signal: AbortSignal.timeout(5000),
+        }).catch(() => null);
+        if (!probe || (!probe.ok && probe.status !== 206)) continue;
+      }
+
       const loudnessDb = data.playerConfig?.audioConfig?.loudnessDb ?? null;
       const details = data.videoDetails || {};
       const entry = {
@@ -160,6 +178,8 @@ async function resolveYoutubeMedia(videoId, quality = 'HIGH', mode = 'audio') {
         loudnessDb: typeof loudnessDb === 'number' ? loudnessDb : null,
         title: details.title || '',
         author: details.author || '',
+        thumbnails: Array.isArray(details.thumbnail?.thumbnails) ? details.thumbnail.thumbnails : [{ url: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`, width: 480, height: 360 }],
+        aspect: chosen.width && chosen.height ? chosen.width / chosen.height : 16 / 9,
         durationSec: Number(details.lengthSeconds) || 0,
         at: Date.now(),
       };
@@ -174,13 +194,31 @@ async function resolveYoutubeMedia(videoId, quality = 'HIGH', mode = 'audio') {
   // Fallback via @distube/ytdl-core
   const info = await ytdl.getInfo(`https://www.youtube.com/watch?v=${videoId}`);
   const formats = mode === 'video'
-    ? info.formats.filter((f) => f.hasVideo && f.hasAudio && f.url)
+    ? info.formats.filter((f) => f.hasVideo && f.url && (!f.width || !f.height || f.width / f.height >= 1.2))
     : info.formats.filter((f) => f.hasAudio && !f.hasVideo && f.url);
   if (!formats.length) {
     throw new Error('No playable stream returned by YouTube clients');
   }
   const sorted = [...formats].sort((a, b) => (b.audioBitrate || b.bitrate || 0) - (a.audioBitrate || a.bitrate || 0));
-  const f = quality === 'LOW' ? sorted[sorted.length - 1] : sorted[0];
+  let f = quality === 'LOW' ? sorted[sorted.length - 1] : sorted[0];
+  if (mode === 'video') {
+    let validVideo = null;
+    for (const cand of sorted) {
+      const probe = await fetch(cand.url, {
+        headers: {
+          Range: 'bytes=0-1',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        },
+        signal: AbortSignal.timeout(4500),
+      }).catch(() => null);
+      if (probe && (probe.ok || probe.status === 206)) {
+        validVideo = cand;
+        break;
+      }
+    }
+    if (!validVideo) throw new Error('No accessible video stream available');
+    f = validVideo;
+  }
   const entry = {
     videoId,
     url: f.url,
@@ -297,6 +335,7 @@ export function createYtMusicRouter() {
     try {
       const resolved = await resolveYoutubeMedia(videoId, quality, mode);
       res.json({
+        videoAvailable: true,
         videoId: resolved.videoId,
         client: resolved.client,
         itag: resolved.itag,
@@ -306,10 +345,17 @@ export function createYtMusicRouter() {
         sampleRate: resolved.sampleRate,
         channels: resolved.channels,
         loudnessDb: resolved.loudnessDb,
+        title: resolved.title || '',
+        author: resolved.author || '',
+        thumbnails: resolved.thumbnails || [{ url: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`, width: 480, height: 360 }],
+        aspect: resolved.aspect || 16 / 9,
         durationSec: resolved.durationSec,
         streamPath: `/api/ytmusic/stream/${videoId}?quality=${encodeURIComponent(quality)}&mode=${mode}`,
       });
     } catch (err) {
+      if (mode === 'video') {
+        return res.json({ videoAvailable: false, videoId });
+      }
       res.status(502).json({ error: 'stream_resolve_failed', message: String(err?.message || err) });
     }
   });

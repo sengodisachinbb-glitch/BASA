@@ -18,6 +18,7 @@ server/data/.token_secret
 uploads/
 server/uploads/
 *.bak
+*-player-script.js
 
 # Build Outputs & Tooling Caches
 dist/

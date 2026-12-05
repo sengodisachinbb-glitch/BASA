@@ -1,20 +1,14 @@
-import crypto from 'node:crypto';
 import { Readable, PassThrough } from 'node:stream';
 import { Router } from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { all, one, run } from '../db/database.js';
-import { assertSafeExternalUrl, decryptSecret, encryptSecret } from '../utils/crypto.js';
-
-const SAAVN_DES_KEY = Buffer.from('38346591', 'utf8');
+import { assertSafeExternalUrl, decryptSecret, desEcbDecryptBase64, encryptSecret } from '../utils/crypto.js';
 
 function decryptSaavnUrl(encryptedBase64, highQuality = true) {
   if (!encryptedBase64) return null;
   try {
-    const decipher = crypto.createDecipheriv('des-ecb', SAAVN_DES_KEY, null);
-    decipher.setAutoPadding(true);
-    let decrypted = decipher.update(encryptedBase64, 'base64', 'utf8');
-    decrypted += decipher.final('utf8');
-    let url = decrypted.trim();
+    let url = (desEcbDecryptBase64(encryptedBase64, '38346591') || '').trim();
+    if (!url) return null;
     if (highQuality) {
       url = url.replace(/_96\.(mp4|m4a)/i, '_320.$1').replace(/_160\.(mp4|m4a)/i, '_320.$1');
     }
@@ -306,22 +300,34 @@ export function createSourcesRouter() {
       });
       const list = Array.isArray(data?.results) ? data.results : [];
       for (const item of list) {
-        const enc = item?.more_info?.encrypted_media_url || item?.encrypted_media_url;
-        if (!item?.id || !item?.title || !enc) continue;
-        const is320 = String(item?.more_info?.['320kbps']) === 'true' || String(item?.['320kbps']) === 'true';
+        const enc = item?.encrypted_media_url || item?.more_info?.encrypted_media_url;
+        const rawTitle = item?.song || item?.title || '';
+        if (!item?.id || !rawTitle || !enc) continue;
+        const cleanText = (s) =>
+          String(s || '')
+            .replace(/&quot;/g, '"')
+            .replace(/&#039;|&apos;/g, "'")
+            .replace(/&amp;/g, '&');
+        const primaryArtistsRaw =
+          item?.primary_artists ||
+          item?.more_info?.artistMap?.primary_artists?.map((a) => a.name).join(', ') ||
+          item?.subtitle ||
+          '';
+        const is320 = String(item?.['320kbps'] ?? item?.more_info?.['320kbps'] ?? 'true') === 'true';
+        const albumName = item?.album || item?.more_info?.album || null;
         results.push({
           sourceId: 'jiosaavn',
           sourceKind: 'jiosaavn',
           sourceName: 'JioSaavn',
           videoId: `saavn:${item.id}`,
           trackId: String(item.id),
-          title: String(item.title).replace(/&quot;/g, '"').replace(/&amp;/g, '&'),
-          artists: String(item?.more_info?.artistMap?.primary_artists?.map((a) => a.name).join(', ') || item.subtitle || '')
+          title: cleanText(rawTitle),
+          artists: cleanText(primaryArtistsRaw)
             .split(',')
             .map((s) => ({ name: s.trim(), id: null }))
             .filter((a) => a.name),
-          album: item?.more_info?.album ? { name: String(item.more_info.album), id: null } : null,
-          durationSec: Number(item?.more_info?.duration) || null,
+          album: albumName ? { name: cleanText(albumName), id: null } : null,
+          durationSec: Number(item?.duration ?? item?.more_info?.duration) || null,
           thumbnail: typeof item.image === 'string' ? item.image.replace('150x150', '500x500') : null,
           format: 'AAC / MP4',
           audioQuality: is320 ? 'HIGH (320kbps)' : 'HIGH (160kbps)',
@@ -331,6 +337,42 @@ export function createSourcesRouter() {
     }
 
     res.json({ results });
+  });
+
+  // JioSaavn direct DES-decrypted Range stream (must register BEFORE `/:id/stream/:trackId`!)
+  router.get('/jiosaavn/stream/:songId', async (req, res) => {
+    try {
+      const data = await fetchSaavnJson({
+        __call: 'song.getDetails',
+        _format: 'json',
+        cc: 'in',
+        pids: req.params.songId,
+      });
+      const song = data?.[req.params.songId] || data?.songs?.[0];
+      const enc = song?.encrypted_media_url || song?.more_info?.encrypted_media_url;
+      const decrypted = decryptSaavnUrl(enc, req.query.hq !== '0');
+      if (!decrypted) return res.status(404).json({ error: 'saavn_stream_not_found' });
+
+      const mediaUrl = assertSafeExternalUrl(decrypted);
+      const headers = {};
+      if (req.headers.range) headers.Range = req.headers.range;
+      const mediaResp = await fetch(mediaUrl, { headers, signal: AbortSignal.timeout(20_000) });
+      res.status(mediaResp.status);
+      for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
+        const val = mediaResp.headers.get(h);
+        if (val) res.setHeader(h, val);
+      }
+      res.setHeader('Access-Control-Expose-Headers', 'X-Basa-Client, X-Basa-Codec, X-Basa-Bitrate');
+      res.setHeader('X-Basa-Client', 'JIOSAAVN');
+      res.setHeader('X-Basa-Codec', 'mp4a.40.2');
+      res.setHeader('X-Basa-Bitrate', decrypted.includes('_320') ? '320' : '160');
+
+      if (!mediaResp.body) return res.end();
+      const s = Readable.fromWeb(mediaResp.body);
+      s.pipe(res);
+    } catch (err) {
+      if (!res.headersSent) res.status(502).json({ error: 'saavn_failed', message: String(err?.message || err) });
+    }
   });
 
   // Resolve and stream an Addon track safely by registered sourceId
@@ -394,42 +436,6 @@ export function createSourcesRouter() {
       s.pipe(pass).pipe(res);
     } catch (err) {
       if (!res.headersSent) res.status(502).json({ error: 'addon_proxy_failed', message: String(err?.message || err) });
-    }
-  });
-
-  // JioSaavn direct DES-decrypted Range stream
-  router.get('/jiosaavn/stream/:songId', async (req, res) => {
-    try {
-      const data = await fetchSaavnJson({
-        __call: 'song.getDetails',
-        _format: 'json',
-        cc: 'in',
-        pids: req.params.songId,
-      });
-      const song = data?.[req.params.songId] || data?.songs?.[0];
-      const enc = song?.encrypted_media_url || song?.more_info?.encrypted_media_url;
-      const decrypted = decryptSaavnUrl(enc, req.query.hq !== '0');
-      if (!decrypted) return res.status(404).json({ error: 'saavn_stream_not_found' });
-
-      const mediaUrl = assertSafeExternalUrl(decrypted);
-      const headers = {};
-      if (req.headers.range) headers.Range = req.headers.range;
-      const mediaResp = await fetch(mediaUrl, { headers, signal: AbortSignal.timeout(20_000) });
-      res.status(mediaResp.status);
-      for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
-        const val = mediaResp.headers.get(h);
-        if (val) res.setHeader(h, val);
-      }
-      res.setHeader('Access-Control-Expose-Headers', 'X-Basa-Client, X-Basa-Codec, X-Basa-Bitrate');
-      res.setHeader('X-Basa-Client', 'JIOSAAVN');
-      res.setHeader('X-Basa-Codec', 'mp4a.40.2');
-      res.setHeader('X-Basa-Bitrate', decrypted.includes('_320') ? '320' : '160');
-
-      if (!mediaResp.body) return res.end();
-      const s = Readable.fromWeb(mediaResp.body);
-      s.pipe(res);
-    } catch (err) {
-      if (!res.headersSent) res.status(502).json({ error: 'saavn_failed', message: String(err?.message || err) });
     }
   });
 

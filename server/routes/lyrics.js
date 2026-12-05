@@ -123,17 +123,21 @@ export function createLyricsRouter() {
     }
   });
 
-  // Multi-language lyrics translation + romanization matching LyricsTranslation.kt
+  // Multi-language lyrics translation + romanization matching LyricsTranslation.kt (with 12h SQLite cache & fallback endpoint)
   router.post('/translate', async (req, res) => {
     const lines = Array.isArray(req.body?.lines) ? req.body.lines.map(String).slice(0, 400) : [];
     const targetLang = typeof req.body?.targetLang === 'string' ? req.body.targetLang.trim() : 'en';
     const includeRomanization = req.body?.romanize !== false;
     if (!lines.length) return res.json({ translations: [], romanizations: [] });
 
-    // Batch using \n join with marker separator as LyricsTranslation.kt does
     const joined = lines.join('\n');
+    const cacheKey = sha256Hex(`translate::${targetLang}::${includeRomanization}::${joined}`);
+    const cached = await one('SELECT payload_json, fetched_at FROM cached_lyrics WHERE cache_key = ?', [cacheKey]);
+    if (cached && Date.now() - cached.fetched_at < LYRIC_CACHE_TTL_MS) {
+      return res.json(JSON.parse(cached.payload_json));
+    }
+
     const params = new URLSearchParams({
-      client: 'gtx',
       sl: 'auto',
       tl: targetLang,
       q: joined,
@@ -141,28 +145,75 @@ export function createLyricsRouter() {
     params.append('dt', 't');
     if (includeRomanization) params.append('dt', 'rm');
 
-    try {
-      const resp = await fetch(`https://translate.googleapis.com/translate_a/single?${params.toString()}`, {
-        headers: { 'User-Agent': 'Mozilla/5.0' },
-        signal: AbortSignal.timeout(12_000),
-      });
-      if (!resp.ok) return res.status(resp.status).json({ error: 'translate_failed' });
-      const raw = await resp.json();
-      const segs = Array.isArray(raw?.[0]) ? raw[0] : [];
-      const translatedText = segs.map((s) => (typeof s?.[0] === 'string' ? s[0] : '')).join('');
-      const romanizedText = segs.map((s) => (typeof s?.[3] === 'string' ? s[3] : '')).filter(Boolean).join('\n');
+    const endpoints = [
+      `https://translate.googleapis.com/translate_a/single?client=gtx&${params.toString()}`,
+      `https://clients5.google.com/translate_a/single?client=dict-chrome-ex&${params.toString()}`,
+    ];
 
-      const translatedLines = translatedText.split('\n');
-      const romanizedLines = romanizedText ? romanizedText.split('\n') : [];
-      res.json({
-        targetLang,
-        detectedLang: typeof raw?.[2] === 'string' ? raw[2] : null,
-        translations: lines.map((_, i) => (translatedLines[i] ?? '').trim()),
-        romanizations: lines.map((_, i) => (romanizedLines[i] ?? '').trim()),
-      });
-    } catch (err) {
-      res.status(502).json({ error: 'translate_error', message: String(err?.message || err) });
+    let lastStatus = 502;
+    for (const url of endpoints) {
+      try {
+        const resp = await fetch(url, {
+          headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
+          signal: AbortSignal.timeout(12_000),
+        });
+        lastStatus = resp.status;
+        if (!resp.ok) continue;
+        const raw = await resp.json();
+        const segs = Array.isArray(raw?.[0]) ? raw[0] : Array.isArray(raw?.sentences) ? raw.sentences.map((s) => [s.trans, s.orig, null, s.translit]) : [];
+        const translatedText = segs.map((s) => (typeof s?.[0] === 'string' ? s[0] : '')).join('');
+        const romanizedText = segs.map((s) => (typeof s?.[3] === 'string' ? s[3] : '')).filter(Boolean).join('\n');
+
+        const translatedLines = translatedText.split('\n');
+        const romanizedLines = romanizedText ? romanizedText.split('\n') : [];
+        const resultPayload = {
+          targetLang,
+          detectedLang: typeof raw?.[2] === 'string' ? raw[2] : typeof raw?.src === 'string' ? raw.src : null,
+          translations: lines.map((_, i) => (translatedLines[i] ?? '').trim()),
+          romanizations: lines.map((_, i) => (romanizedLines[i] ?? '').trim()),
+        };
+        await run(
+          `INSERT INTO cached_lyrics (cache_key, provider, payload_json, fetched_at)
+           VALUES (?, 'translate', ?, ?)
+           ON CONFLICT (cache_key) DO UPDATE SET payload_json = excluded.payload_json, fetched_at = excluded.fetched_at`,
+          [cacheKey, JSON.stringify(resultPayload), Date.now()],
+        );
+        return res.json(resultPayload);
+      } catch {
+        // Try fallback endpoint
+      }
     }
+
+    // Fallback to MyMemory free translation endpoint if Google rate-limits (HTTP 429)
+    try {
+      const sampleLines = lines.slice(0, 40);
+      const sep = ' ||| ';
+      const qText = sampleLines.join(sep).slice(0, 480);
+      const mmUrl = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(qText)}&langpair=${encodeURIComponent(`autodetect|${targetLang}`)}`;
+      const mmResp = await fetch(mmUrl, { headers: { 'User-Agent': 'BASA/2.0' }, signal: AbortSignal.timeout(8000) });
+      if (mmResp.ok) {
+        const mmJson = await mmResp.json();
+        const translatedJoined = mmJson?.responseData?.translatedText || '';
+        const parts = translatedJoined.split(/\s*\|\|\|\s*/);
+        const resultPayload = {
+          targetLang,
+          detectedLang: mmJson?.responseData?.detectedLanguage || null,
+          translations: lines.map((orig, i) => (parts[i] ?? orig).trim()),
+          romanizations: lines.map(() => ''),
+        };
+        await run(
+          `INSERT INTO cached_lyrics (cache_key, provider, payload_json, fetched_at)
+           VALUES (?, 'translate', ?, ?)
+           ON CONFLICT (cache_key) DO UPDATE SET payload_json = excluded.payload_json, fetched_at = excluded.fetched_at`,
+          [cacheKey, JSON.stringify(resultPayload), Date.now()],
+        );
+        return res.json(resultPayload);
+      }
+    } catch {
+      // Fall through cleanly
+    }
+
+    res.status(lastStatus).json({ error: 'translate_failed', message: `Translation temporarily rate-limited (${lastStatus})` });
   });
 
   return router;
