@@ -1,4 +1,4 @@
-import type { DetectedExtension } from '@bitchord/shared/bridge';
+import type { DetectedExtension } from '@basa/shared/bridge';
 import { create } from 'zustand';
 import type { Track } from '@/data/music/types';
 import { extensionQueryKey } from '@/extension/useExtension';
@@ -21,7 +21,10 @@ import {
   type QueueSource,
 } from '@/playback/queue/timeline';
 import { trackLog } from '@/playback/trackLog';
-import type { LoadedTrack, YouTubeEngine } from '@/playback/youtube/engine';
+import type { LoadedTrack } from '@/playback/youtube/engine';
+import { dspEngine } from '@/playback/audio/dspChain';
+import { installPlayerLifecycleHooks } from '@/playback/audio/playerIntegration';
+import type { UnifiedAudioEngine } from '@/playback/audio/unifiedEngine';
 
 export interface NowPlaying {
   videoId: string;
@@ -90,7 +93,7 @@ interface PlayerState extends Settings {
 
 // ---- Settings, kept across visits ---------------------------------------------------
 
-const SETTINGS_KEY = 'bitchord:player';
+const SETTINGS_KEY = 'basa:player';
 const DEFAULT_SETTINGS: Settings = { shuffle: false, repeat: 'off', autoplay: true, volume: 1, muted: false, crossfadeSec: 0 };
 
 function loadSettings(): Settings {
@@ -109,7 +112,7 @@ function saveSettings(state: Settings) {
 // ---- Decks: two engines, so a crossfade can play the next track under this one ------------
 
 interface Deck {
-  engine: YouTubeEngine;
+  engine: UnifiedAudioEngine;
   audio: HTMLAudioElement;
   /** The crossfade's share of the volume, 0–1. */
   gain: number;
@@ -128,14 +131,20 @@ function getDecks(): Promise<Deck[]> {
   decksPromise ??= (async () => {
     // Shaka, YouTube.js and googlevideo are the heavy part of the app; they
     // load on the first play, not with the page (prompt §3).
-    const { YouTubeEngine } = await import('@/playback/youtube/engine');
+    const { UnifiedAudioEngine } = await import('@/playback/audio/unifiedEngine');
+    queueMicrotask(() => {
+      if (decks && decks[0] && decks[1]) {
+        dspEngine.attachDecks([decks[0].audio, decks[1].audio]);
+        installPlayerLifecycleHooks(usePlayer, () => decks, () => active);
+      }
+    });
     decks = [0, 1].map((n) => {
       const audio = new Audio();
       audio.preload = 'auto';
       // Media from another origin is silent inside an AudioContext unless it
       // is fetched with CORS (prompt §6, the Web Audio caveat).
       audio.crossOrigin = 'anonymous';
-      const engine = new YouTubeEngine(audio);
+      const engine = new UnifiedAudioEngine(audio);
       const deck: Deck = { engine, audio, gain: 1 };
       engine.onFatal = (videoId, message) => {
         if (decks?.[active] !== deck) return;
@@ -441,15 +450,7 @@ async function startAt(at: number, { startSec = 0, auto = false, autoplay = true
   cancelCrossfade();
   const token = ++loadToken;
 
-  if (!extensionReady()) {
-    usePlayer.setState({
-      index: at,
-      nowPlaying: { ...hintOf(entry.track), title: entry.track.title || 'Can’t play this here yet' },
-      status: 'error',
-      error: 'YouTube playback needs the BitChord extension.',
-    });
-    return;
-  }
+  await dspEngine.resume().catch(() => {});
 
   usePlayer.setState({ index: at, nowPlaying: hintOf(entry.track), status: 'loading', error: null });
   updateMediaSession(usePlayer.getState().nowPlaying);

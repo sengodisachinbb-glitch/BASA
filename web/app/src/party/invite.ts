@@ -1,13 +1,10 @@
 /**
- * Party invites (JamInviteLink.kt): `https://bitchord.kushagrasingh.in/invite/<CODE>`,
- * optionally `?server=<custom server>`, and `bitchord://party/<CODE>`. On the
- * web the first is a route of this app (`/invite/:code`).
+ * Party invites: `https://<host>/invite/<CODE>`, `basa://party/<CODE>`, or `bitchord://party/<CODE>`.
  */
 
-export const INVITE_ORIGIN = 'https://bitchord.kushagrasingh.in';
+export const INVITE_ORIGIN = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
 export const CODE_LENGTH = 6;
 
-/** Letters and digits only, upper case; null unless it's six of them. */
 export function cleanCode(raw: string): string | null {
   const cleaned = raw.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
   return cleaned.length === CODE_LENGTH ? cleaned : null;
@@ -32,7 +29,7 @@ export function parseInvite(value: string): { code: string; serverUrl: string | 
     return null;
   }
   const server = sanitizeServerUrl(url.searchParams.get('server'));
-  if (url.protocol === 'bitchord:' && url.host.toLowerCase() === 'party') {
+  if ((url.protocol === 'basa:' || url.protocol === 'bitchord:') && url.host.toLowerCase() === 'party') {
     const code = cleanCode(url.pathname.replace(/^\/+|\/+$/g, '') || url.searchParams.get('code') || '');
     return code ? { code, serverUrl: server } : null;
   }
@@ -41,9 +38,9 @@ export function parseInvite(value: string): { code: string; serverUrl: string | 
   return null;
 }
 
-/** The link to share (JamInviteLink.url): a custom server's own invite page, else the public site's. */
 export function inviteUrl(code: string, customServer: string | null): string {
   const base = customServer?.trim().replace(/\/+$/, '');
-  const origin = base && base.toLowerCase() !== INVITE_ORIGIN ? base : INVITE_ORIGIN;
+  const currentOrigin = typeof window !== 'undefined' ? window.location.origin : INVITE_ORIGIN;
+  const origin = base && base.toLowerCase() !== currentOrigin.toLowerCase() ? base : currentOrigin;
   return `${origin}/invite/${code.toUpperCase()}`;
 }

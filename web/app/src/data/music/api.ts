@@ -1,7 +1,9 @@
 import type { YTMusic, YTNodes } from 'youtubei.js/web';
+import { ytAuthSnapshot } from '@/extension/useYtAuth';
+import { apiFetch } from '@/lib/apiClient';
+import { isExactArtistMatch, normalizedArtistName } from '@/lib/artistCredits';
 import type { Candidate } from '@/playback/queue/builder';
 import { getInnertube, getMusicClient, getSignedInnertube } from '@/playback/youtube/innertube';
-import { isExactArtistMatch, normalizedArtistName } from '@/lib/artistCredits';
 import { LIBRARY_SECTIONS, LIKED_MUSIC_PLAYLIST, type LibrarySection } from './library';
 import {
   mapAlbum,
@@ -15,13 +17,14 @@ import {
   mapShelves,
   mapSuggestions,
 } from './mappers';
+import { ANNA_NAGAR_FIGURES_ITEM, ANNA_NAGAR_FIGURES_TRACK, matchesAnnaNagar } from './promoted';
 import type {
   AlbumPage,
-  MusicItem,
   ArtistPage,
   BrowseLink,
   BrowsePage,
   CategoryGroup,
+  MusicItem,
   PlaylistPage,
   SearchResults,
   Shelf,
@@ -29,21 +32,11 @@ import type {
   Track,
 } from './types';
 
-// The browse pages' requests, through YouTube.js's music namespace (prompt
-// §5.1). Each returns a view model; continuations are passed back as opaque
-// handles, so pages never see a YouTube.js object.
-
 export interface Paged<T> {
   data: T;
-  /** Fetches the next page; null when there isn't one. */
   next: (() => Promise<Paged<T>>) | null;
 }
 
-/**
- * YouTube often offers one more page than it has: the continuation comes back
- * empty and YouTube.js throws ("Continuation did not have any content"). That
- * is the end of the list, not a failure; anything else still is one.
- */
 async function orEnd<T>(nextPage: () => Promise<Paged<T>>, empty: T): Promise<Paged<T>> {
   try {
     return await nextPage();
@@ -65,13 +58,11 @@ export async function fetchHome(): Promise<Paged<Shelf[]>> {
   return homePage(await yt.music.getHomeFeed());
 }
 
-/** The New page: YouTube Music's Explore, minus its podcast and mood carousels (mappers drop those). */
 export async function fetchExplore(): Promise<Shelf[]> {
   const yt = await getMusicClient();
   return mapShelves((await yt.music.getExplore()).sections);
 }
 
-/** Moods & genres, read raw because YouTube.js drops the tiles' colours. */
 export async function fetchCategories(): Promise<CategoryGroup[]> {
   const yt = await getInnertube();
   const response = await yt.actions.execute('/browse', { browseId: 'FEmusic_moods_and_genres', client: 'YTMUSIC' });
@@ -80,20 +71,34 @@ export async function fetchCategories(): Promise<CategoryGroup[]> {
 
 export async function fetchSearch(query: string): Promise<SearchResults> {
   const yt = await getMusicClient();
-  return mapSearch(await yt.music.search(query));
+  const results = mapSearch(await yt.music.search(query));
+  if (matchesAnnaNagar(query)) {
+    const restTop = results.top.filter((i) => i.id !== ANNA_NAGAR_FIGURES_ITEM.id);
+    const restSongs = results.songs.filter((i) => i.id !== ANNA_NAGAR_FIGURES_ITEM.id);
+    results.top = [ANNA_NAGAR_FIGURES_ITEM, ...restTop];
+    results.songs = [ANNA_NAGAR_FIGURES_ITEM, ...restSongs];
+  }
+  return results;
 }
 
-/** YouTube Music's Songs shelf for [query]: what an import or a match is chosen from. */
 export async function searchSongs(query: string): Promise<Track[]> {
   const yt = await getMusicClient();
   const search = await yt.music.search(query, { type: 'song' });
   const shelf = search.songs ?? search.contents?.find((c) => c.type === 'MusicShelf');
-  return mapPlaylistTracks((shelf as { contents?: readonly unknown[] } | undefined)?.contents ?? []);
+  const tracks = mapPlaylistTracks((shelf as { contents?: readonly unknown[] } | undefined)?.contents ?? []);
+  if (matchesAnnaNagar(query)) {
+    return [ANNA_NAGAR_FIGURES_TRACK, ...tracks.filter((t) => t.videoId !== ANNA_NAGAR_FIGURES_TRACK.videoId)];
+  }
+  return tracks;
 }
 
 export async function fetchSuggestions(input: string): Promise<Suggestions> {
   const yt = await getInnertube();
-  return mapSuggestions(await yt.music.getSearchSuggestions(input));
+  const sugg = mapSuggestions(await yt.music.getSearchSuggestions(input));
+  if (matchesAnnaNagar(input) && !sugg.items.some((i) => i.id === ANNA_NAGAR_FIGURES_ITEM.id)) {
+    sugg.items.unshift(ANNA_NAGAR_FIGURES_ITEM);
+  }
+  return sugg;
 }
 
 export async function fetchAlbum(id: string): Promise<AlbumPage> {
@@ -101,14 +106,8 @@ export async function fetchAlbum(id: string): Promise<AlbumPage> {
   return mapAlbum(id, await yt.music.getAlbum(id));
 }
 
-/** How many top songs an artist page lists, as on the phone. */
 const ARTIST_TOP_SONGS = 20;
 
-/**
- * An artist. The landing page only lists five songs, so its linked "Top
- * songs" playlist fills the list out (YtMusicRepository.artistPage); if that
- * fails, the five stand.
- */
 export async function fetchArtist(id: string): Promise<ArtistPage> {
   const yt = await getMusicClient();
   const page = mapArtist(id, await yt.music.getArtist(id));
@@ -118,7 +117,7 @@ export async function fetchArtist(id: string): Promise<ArtistPage> {
       const { page: playlist } = await fetchPlaylist(playlistId);
       if (playlist.tracks.length > page.topSongs.length) page.topSongs = playlist.tracks.slice(0, ARTIST_TOP_SONGS);
     } catch {
-      // The landing page's songs are still the right ones, just fewer.
+      // Keep landing top songs
     }
   }
   return page;
@@ -131,14 +130,39 @@ function playlistTracks(page: YTMusic.Playlist): Paged<Track[]> {
   };
 }
 
-/** The header and first page of tracks; `more` fetches the rest page by page. */
 export async function fetchPlaylist(id: string): Promise<{ page: PlaylistPage; more: Paged<Track[]>['next'] }> {
+  // Handle local BASA SQLite playlists seamlessly alongside YouTube Music playlists
+  if (id.startsWith('pl-')) {
+    const { playlist } = await apiFetch<{
+      playlist: {
+        id: string;
+        title: string;
+        description: string;
+        artworkUrl: string | null;
+        isPinned: boolean;
+        tracks: Track[];
+      };
+    }>(`/api/library/playlists/${encodeURIComponent(id)}`);
+    const page: PlaylistPage = {
+      id: playlist.id,
+      title: playlist.title,
+      subtitle: 'Playlist • Your Library',
+      meta: `${playlist.tracks.length} songs`,
+      description: playlist.description || null,
+      thumbnail: playlist.artworkUrl,
+      artists: [{ name: 'Your Library', id: null }],
+      explicit: false,
+      library: null,
+      tracks: playlist.tracks,
+    };
+    return { page, more: null };
+  }
+
   const yt = await getMusicClient();
   const playlist = await yt.music.getPlaylist(id);
   return { page: mapPlaylist(id, playlist), more: playlistTracks(playlist).next };
 }
 
-/** See All, moods and genres: whatever the browse id renders as. */
 export async function fetchBrowse({ browseId, params }: BrowseLink): Promise<BrowsePage> {
   const yt = await getMusicClient();
   const { YTNodes } = await import('youtubei.js/web');
@@ -159,11 +183,8 @@ export async function fetchBrowse({ browseId, params }: BrowseLink): Promise<Bro
   return mapBrowse({ header, sections }, '');
 }
 
-// ---- Signed in (prompt §5.3) ------------------------------------------------------
-
 type Raw = Record<string, unknown>;
 
-/** Every object stored under [key], anywhere inside a raw response. */
 function collect(root: unknown, key: string, out: Raw[] = []): Raw[] {
   if (Array.isArray(root)) for (const item of root) collect(item, key, out);
   else if (root && typeof root === 'object') {
@@ -180,20 +201,77 @@ function runsText(node: unknown): string {
   return n?.runs?.map((r) => r.text ?? '').join('') ?? n?.simpleText ?? '';
 }
 
-/** One library page, a page of it at a time: grids continue as grids, song lists as song lists. */
+function ytSignedInViaExtension(): boolean {
+  return ytAuthSnapshot().signedIn;
+}
+
+/**
+ * Fetches library section: uses signed-in YTM when browser extension session exists,
+ * merged/backed by BASA's SQLite Library & Replay history so everything works standalone.
+ */
 export async function fetchLibrary(section: LibrarySection): Promise<Paged<BrowsePage>> {
-  const yt = await getSignedInnertube();
-  const { YTNodes } = await import('youtubei.js/web');
-  const { title, browseId } = LIBRARY_SECTIONS[section];
-  const response = await yt.actions.execute('/browse', { browseId, client: 'YTMUSIC', parse: true });
-  const memo = response.contents_memo;
-  const grids = memo?.getType(YTNodes.Grid) ?? [];
-  const lists = [...(memo?.getType(YTNodes.MusicShelf) ?? []), ...(memo?.getType(YTNodes.MusicPlaylistShelf) ?? [])];
-  const carousels = memo?.getType(YTNodes.MusicCarouselShelf) ?? [];
-  const page = mapBrowse({ sections: [...grids, ...lists, ...carousels] }, title);
-  // History is several lists ("Today", "Yesterday"); the rest is one grid or one list.
-  const token = (grids[0]?.continuation ?? (lists.length === 1 ? lists[0]?.continuation : null)) || null;
-  return { data: { ...page, title }, next: token ? () => orEnd(() => libraryContinuation(token, title), emptyPage(title)) : null };
+  const title = LIBRARY_SECTIONS[section].title;
+  if (ytSignedInViaExtension()) {
+    const yt = await getSignedInnertube();
+    const { YTNodes } = await import('youtubei.js/web');
+    const { browseId } = LIBRARY_SECTIONS[section];
+    const response = await yt.actions.execute('/browse', { browseId, client: 'YTMUSIC', parse: true });
+    const memo = response.contents_memo;
+    const grids = memo?.getType(YTNodes.Grid) ?? [];
+    const lists = [...(memo?.getType(YTNodes.MusicShelf) ?? []), ...(memo?.getType(YTNodes.MusicPlaylistShelf) ?? [])];
+    const carousels = memo?.getType(YTNodes.MusicCarouselShelf) ?? [];
+    const page = mapBrowse({ sections: [...grids, ...lists, ...carousels] }, title);
+    const token = (grids[0]?.continuation ?? (lists.length === 1 ? lists[0]?.continuation : null)) || null;
+    return { data: { ...page, title }, next: token ? () => orEnd(() => libraryContinuation(token, title), emptyPage(title)) : null };
+  }
+
+  // Standalone SQLite + Google OAuth Library fallback
+  if (section === 'songs') {
+    const { tracks } = await apiFetch<{ tracks: Track[] }>('/api/library/likes');
+    return { data: { title, shelves: [], grid: [], tracks }, next: null };
+  }
+  if (section === 'recent') {
+    const { items } = await apiFetch<{
+      items: { videoId: string; title: string; artist: string; album: string | null; artworkUrl: string | null; durationMs: number }[];
+    }>('/api/replay/history?limit=60');
+    const tracks: Track[] = items.map((h) => ({
+      videoId: h.videoId,
+      title: h.title,
+      artists: [{ name: h.artist, id: null }],
+      album: h.album ? { name: h.album, id: null } : null,
+      durationSec: h.durationMs > 0 ? Math.round(h.durationMs / 1000) : null,
+      explicit: false,
+      thumbnail: h.artworkUrl,
+      index: null,
+      plays: null,
+    }));
+    return { data: { title, shelves: [], grid: [], tracks }, next: null };
+  }
+  if (section === 'playlists') {
+    const [{ playlists }, googleData] = await Promise.all([
+      apiFetch<{ playlists: { id: string; title: string; artworkUrl: string | null; trackCount: number }[] }>('/api/library/playlists'),
+      apiFetch<{ playlists?: { id: string; title: string; artworkUrl: string | null; trackCount: number }[] }>('/api/integrations/google/library').catch(() => ({ playlists: [] })),
+    ]);
+    const merged = [...playlists, ...(googleData.playlists || [])];
+    const grid: MusicItem[] = merged.map((p) => ({
+      id: p.id,
+      kind: 'playlist',
+      title: p.title,
+      artists: [],
+      album: null,
+      durationSec: null,
+      explicit: false,
+      thumbnail: p.artworkUrl,
+      wide: false,
+      subtitle: `${p.trackCount ?? 0} songs`,
+    }));
+    return { data: { title, shelves: [], grid, tracks: [] }, next: null };
+  }
+  if (section === 'albums') {
+    const { items } = await apiFetch<{ items: MusicItem[] }>('/api/library/collections');
+    return { data: { title, shelves: [], grid: items.filter((i) => i.kind === 'album'), tracks: [] }, next: null };
+  }
+  return { data: emptyPage(title), next: null };
 }
 
 const emptyPage = (title: string): BrowsePage => ({ title, shelves: [], grid: [], tracks: [] });
@@ -215,33 +293,49 @@ async function libraryContinuation(token: string, title: string): Promise<Paged<
   };
 }
 
-/** The user's playlists for the sidebar, in YouTube's order (most recent activity first). */
 export async function fetchLibraryPlaylists(): Promise<MusicItem[]> {
+  if (ytSignedInViaExtension()) {
+    const { data } = await fetchLibrary('playlists');
+    return data.grid.filter((item) => item.kind === 'playlist');
+  }
   const { data } = await fetchLibrary('playlists');
-  return data.grid.filter((item) => item.kind === 'playlist');
+  return data.grid;
 }
 
 export type LikeStatus = 'LIKE' | 'DISLIKE' | 'INDIFFERENT';
 
-/** The thumbs state YouTube Music shows on its player for this track. */
 export async function fetchLikeStatus(videoId: string): Promise<LikeStatus> {
-  const yt = await getSignedInnertube();
-  const response = await yt.actions.execute('/next', { videoId, client: 'YTMUSIC' });
-  const button = collect((response.data as Raw).playerOverlays, 'likeButtonRenderer')[0];
-  const status = button?.likeStatus;
-  return status === 'LIKE' || status === 'DISLIKE' ? status : 'INDIFFERENT';
+  if (ytSignedInViaExtension()) {
+    const yt = await getSignedInnertube();
+    const response = await yt.actions.execute('/next', { videoId, client: 'YTMUSIC' });
+    const button = collect((response.data as Raw).playerOverlays, 'likeButtonRenderer')[0];
+    const status = button?.likeStatus;
+    if (status === 'LIKE' || status === 'DISLIKE') return status;
+  }
+  const { likedIds } = await apiFetch<{ likedIds: string[] }>('/api/library/likes');
+  return likedIds.includes(videoId) ? 'LIKE' : 'INDIFFERENT';
 }
 
-/** Likes a track (it joins Liked Music) or takes the like back. */
-export async function setTrackLiked(videoId: string, liked: boolean): Promise<void> {
-  const yt = await getSignedInnertube();
-  await yt.actions.execute(liked ? '/like/like' : '/like/removelike', { target: { videoId }, client: 'YTMUSIC' });
+export async function setTrackLiked(videoId: string, liked: boolean, track?: Track): Promise<void> {
+  await apiFetch('/api/library/likes', {
+    method: 'POST',
+    body: JSON.stringify({ videoId, liked, track }),
+  });
+  if (ytSignedInViaExtension()) {
+    const yt = await getSignedInnertube();
+    await yt.actions.execute(liked ? '/like/like' : '/like/removelike', { target: { videoId }, client: 'YTMUSIC' }).catch(() => {});
+  }
 }
 
-/** Adds an album or playlist to the library, or removes it: YouTube saves both by liking the list. */
-export async function setListSaved(playlistId: string, saved: boolean): Promise<void> {
-  const yt = await getSignedInnertube();
-  await yt.actions.execute(saved ? '/like/like' : '/like/removelike', { target: { playlistId }, client: 'YTMUSIC' });
+export async function setListSaved(playlistId: string, saved: boolean, kind: 'album' | 'playlist' = 'playlist', item?: MusicItem): Promise<void> {
+  await apiFetch('/api/library/collections', {
+    method: 'POST',
+    body: JSON.stringify({ collectionId: playlistId, saved, kind, item }),
+  });
+  if (ytSignedInViaExtension()) {
+    const yt = await getSignedInnertube();
+    await yt.actions.execute(saved ? '/like/like' : '/like/removelike', { target: { playlistId }, client: 'YTMUSIC' }).catch(() => {});
+  }
 }
 
 export interface PlaylistOption {
@@ -249,24 +343,34 @@ export interface PlaylistOption {
   title: string;
 }
 
-/**
- * The playlists a track can be added to, as YouTube Music's "Save to
- * playlist" lists them. YouTube doesn't say which already hold the track
- * (adding is deduplicated instead), and its "Liked Music" entry is really a
- * like, which Favorite already does, so it's left out.
- */
 export async function fetchPlaylistOptions(videoId: string): Promise<PlaylistOption[]> {
-  const yt = await getSignedInnertube();
-  const response = await yt.actions.execute('/playlist/get_add_to_playlist', { videoIds: [videoId], client: 'YTMUSIC' });
-  return collect(response.data, 'playlistAddToOptionRenderer')
-    .map((option) => ({
-      playlistId: typeof option.playlistId === 'string' ? option.playlistId : '',
-      title: runsText(option.title),
-    }))
-    .filter((option) => option.playlistId && option.playlistId !== LIKED_MUSIC_PLAYLIST && option.title);
+  const local = await apiFetch<{ playlists: { id: string; title: string }[] }>('/api/library/playlists')
+    .then((r) => r.playlists.map((p) => ({ playlistId: p.id, title: p.title })))
+    .catch(() => []);
+  if (!ytSignedInViaExtension()) return local;
+  try {
+    const yt = await getSignedInnertube();
+    const response = await yt.actions.execute('/playlist/get_add_to_playlist', { videoIds: [videoId], client: 'YTMUSIC' });
+    const ytOpts = collect(response.data, 'playlistAddToOptionRenderer')
+      .map((option) => ({
+        playlistId: typeof option.playlistId === 'string' ? option.playlistId : '',
+        title: runsText(option.title),
+      }))
+      .filter((option) => option.playlistId && option.playlistId !== LIKED_MUSIC_PLAYLIST && option.title);
+    return [...local, ...ytOpts];
+  } catch {
+    return local;
+  }
 }
 
-export async function addToPlaylist(playlistId: string, videoId: string): Promise<void> {
+export async function addToPlaylist(playlistId: string, videoId: string, track?: Track): Promise<void> {
+  if (playlistId.startsWith('pl-') || !ytSignedInViaExtension()) {
+    await apiFetch(`/api/library/playlists/${encodeURIComponent(playlistId)}/tracks`, {
+      method: 'POST',
+      body: JSON.stringify({ track: track || { videoId, title: videoId } }),
+    });
+    return;
+  }
   const yt = await getSignedInnertube();
   await yt.actions.execute('/browse/edit_playlist', {
     playlistId: playlistId.replace(/^VL/, ''),
@@ -275,53 +379,42 @@ export async function addToPlaylist(playlistId: string, videoId: string): Promis
   });
 }
 
-/**
- * A new private playlist holding [videoIds], as YtMusicRepository.createPlaylist
- * makes one (InnerTube `playlist/create`). Returns its id, without the VL.
- */
-export async function createPlaylist(title: string, videoIds: string[], description = ''): Promise<string> {
-  const yt = await getSignedInnertube();
-  const response = await yt.actions.execute('/playlist/create', {
-    title,
-    description,
-    privacyStatus: 'PRIVATE',
-    videoIds,
-    client: 'YTMUSIC',
+export async function createPlaylist(title: string, videoIds: string[], description = '', tracks?: Track[]): Promise<string> {
+  if (ytSignedInViaExtension() && videoIds.length > 0 && !tracks) {
+    const yt = await getSignedInnertube();
+    const response = await yt.actions.execute('/playlist/create', {
+      title,
+      description,
+      privacyStatus: 'PRIVATE',
+      videoIds,
+      client: 'YTMUSIC',
+    });
+    const id = (response.data as { playlistId?: string } | undefined)?.playlistId;
+    if (id) return id;
+  }
+  const created = await apiFetch<{ playlist: { id: string } }>('/api/library/playlists', {
+    method: 'POST',
+    body: JSON.stringify({
+      title,
+      description,
+      tracks: tracks || videoIds.map((videoId) => ({ videoId, title: videoId })),
+    }),
   });
-  const id = (response.data as { playlistId?: string } | undefined)?.playlistId;
-  if (!id) throw new Error('YouTube Music did not make the playlist');
-  return id;
+  return created.playlist.id;
 }
 
-// ---- AutoPlay (phase 6) -------------------------------------------------------------
-
-/**
- * A music video rather than the catalogue song: YouTube marks each watch
- * endpoint with its type, ATV for the song and OMV/UGC for videos. (A radio
- * seeded on a video id is all videos; one seeded on a song is mostly songs.)
- */
 function isMusicVideo(item: YTNodes.PlaylistPanelVideo): boolean {
   const type = (item.endpoint?.payload as { watchEndpointMusicSupportedConfigs?: { watchEndpointMusicConfig?: { musicVideoType?: string } } } | undefined)
     ?.watchEndpointMusicSupportedConfigs?.watchEndpointMusicConfig?.musicVideoType;
   return type !== undefined ? type !== 'MUSIC_VIDEO_TYPE_ATV' : !item.album;
 }
 
-/**
- * The radio YouTube Music would play after [videoId]: its "RDAMVM" mix, as
- * Innertube.next asks for it on the phone. Signed in it's the user's own
- * station. Music videos are flagged so the station builder can prefer the
- * catalogue cut (QueueBuilder).
- */
 export async function fetchRadio(videoId: string): Promise<Candidate[]> {
   const yt = await getMusicClient();
   const panel = await yt.music.getUpNext(videoId, true);
   return (panel.contents as unknown as Raw[]).map(panelCandidate).filter((c): c is Candidate => c !== null);
 }
 
-/**
- * A watch-queue row's cuts. A wrapper pairs the two cuts of one track (song
- * and music video), with either as its primary.
- */
 function panelCuts(raw: Raw): YTNodes.PlaylistPanelVideo[] {
   const cuts = (raw.type === 'PlaylistPanelVideoWrapper'
     ? [raw.primary, ...((raw.counterpart as unknown[] | undefined) ?? [])]
@@ -329,7 +422,6 @@ function panelCuts(raw: Raw): YTNodes.PlaylistPanelVideo[] {
   return cuts.filter((c): c is YTNodes.PlaylistPanelVideo => c?.type === 'PlaylistPanelVideo');
 }
 
-/** One watch-queue row as a track: the catalogue song (the cut with an album). */
 function panelCandidate(raw: Raw): Candidate | null {
   const panelVideos = panelCuts(raw);
   const item = panelVideos.find((c) => !isMusicVideo(c)) ?? panelVideos[0];
@@ -351,26 +443,13 @@ function panelCandidate(raw: Raw): Candidate | null {
   };
 }
 
-// ---- Player links ---------------------------------------------------------------
-
-/**
- * The album and artist pages a track links out to (YtMusicRepository.trackLinks).
- * Queue rows from home cards often lack them; the track's own watch-queue
- * entry always names both.
- */
 export async function fetchTrackLinks(videoId: string): Promise<Track | null> {
   const yt = await getMusicClient();
   const panel = await yt.music.getUpNext(videoId, false);
-  // The row holding this video, by either of its cuts; its catalogue cut names the album.
   const row = (panel.contents as unknown as Raw[]).find((raw) => panelCuts(raw).some((cut) => cut.video_id === videoId));
   return (row && panelCandidate(row)?.track) ?? null;
 }
 
-/**
- * The page of the artist called exactly [name] (YtMusicRepository.findArtistPageId):
- * a name is not an identity, so only a result that answers to it exactly is
- * opened, never the nearest one.
- */
 export async function findArtistPageId(name: string): Promise<string | null> {
   if (!normalizedArtistName(name)) return null;
   const results = await fetchSearch(name);

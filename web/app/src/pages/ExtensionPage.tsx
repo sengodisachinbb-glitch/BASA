@@ -2,7 +2,7 @@ import { ChevronRight } from 'lucide-react';
 import { useState, type ComponentType } from 'react';
 import { FaChrome, FaFirefoxBrowser } from 'react-icons/fa';
 import { SiDiscord, SiSpotify, SiYoutubemusic } from 'react-icons/si';
-import type { Capability } from '@bitchord/shared/bridge';
+import type { Capability } from '@basa/shared/bridge';
 import { PageHeader } from '@/components/PageHeader';
 import { config } from '@/config';
 import { useExtension, type ExtensionStatus } from '@/extension/useExtension';
@@ -26,11 +26,11 @@ interface Download {
 
 /**
  * The two builds, as published (extension.json): the zip and the folder in it
- * carry the version, "bitchord-extension-chrome (0.4.3)". Before that file
+ * carry the version, "basa-extension-chrome (0.4.3)". Before that file
  * has loaded, the configured URLs and the unversioned names stand in.
  */
 function downloadsFor(published: PublishedExtension | null): Download[] {
-  const folder = (browser: Browser) => `bitchord-extension-${browser}${published ? ` (${published.version})` : ''}`;
+  const folder = (browser: Browser) => `basa-extension-${browser}${published ? ` (${published.version})` : ''}`;
   return [
     {
       browser: 'chrome',
@@ -101,8 +101,8 @@ function youtubeStatus(auth: YtAuthStatus): string | null {
 /** One integration's state, honest about what this extension version can do. */
 function integrationStatus(status: ExtensionStatus, integration: Integration, auth: YtAuthStatus): string {
   if (status.state === 'checking') return 'Checking…';
-  if (status.state === 'missing') return 'Needs the extension';
-  if (!status.extension.info.capabilities.includes(integration.capability)) return 'Not available in this version yet';
+  if (status.state === 'missing') return 'Handled by BASA Server (optional extension)';
+  if (!status.extension.info.capabilities.includes(integration.capability)) return 'Handled by BASA Server';
   return (integration.capability === 'yt' && youtubeStatus(auth)) || integration.ready;
 }
 
@@ -121,7 +121,7 @@ export default function ExtensionPage() {
 
   return (
     <div className={settingsUi.centered}>
-      <PageHeader title="BitChord Extension" />
+      <PageHeader title="BASA Companion Extension" />
       <div className={settingsUi.body}>
         <section className={settingsUi.group} aria-live="polite">
           <div className={settingsUi.row}>
@@ -184,8 +184,8 @@ export default function ExtensionPage() {
           </>
         )}
         <p className={settingsUi.footer}>
-          The extension does the networking and sign-in work a web page isn’t allowed to do. Addons and most lyric
-          providers work without it.
+          BASA Server handles audio streaming, lyrics, Apple Music artwork, and add-on sources directly in any
+          browser. Install the optional companion extension only if you want browser-cookie YouTube sync or legacy relay.
         </p>
 
         <h2 className={settingsUi.sectionHeader}>Get the extension</h2>

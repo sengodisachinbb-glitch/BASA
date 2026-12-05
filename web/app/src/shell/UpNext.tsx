@@ -1,10 +1,14 @@
 import { party, useParty } from '@/party/listenTogether';
-import { Infinity as InfinityIcon, MoreHorizontal, X } from 'lucide-react';
+import { Clock, Infinity as InfinityIcon, MoreHorizontal, SlidersHorizontal, X } from 'lucide-react';
 import { useCallback, useState } from 'react';
+import { Link } from 'react-router';
 import { Menu, MenuHeader, MenuItem, MenuSeparator } from '@/components/Menu';
 import { Artwork } from '@/components/music/Artwork';
 import { formatDuration } from '@/components/music/links';
+import { useSleepTimer } from '@/playback/audio/playerIntegration';
+import { useNerdStats } from '@/playback/audio/nerdStats';
 import { autoplaySectionStart, upcomingUserQueueIndices, type QueueEntry } from '@/playback/queue/timeline';
+import { useAppSettings } from '@/state/appSettings';
 import { CROSSFADE_CHOICES, usePlayer } from '@/state/player';
 
 // The panel's square buttons: AutoPlay (the key colour when on) and the options menu.
@@ -114,6 +118,11 @@ export function UpNext() {
   const repeat = usePlayer((s) => s.repeat);
   const crossfadeSec = usePlayer((s) => s.crossfadeSec);
   const { clearUpNext, setAutoplay, setCrossfade, move } = usePlayer.getState();
+  const sleep = useSleepTimer();
+  const nerd = useNerdStats();
+  const showNerdStats = useAppSettings((s) => s.showNerdStats);
+  const playbackSpeed = useAppSettings((s) => s.playbackSpeed);
+  const setSetting = useAppSettings((s) => s.setSetting);
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const [dragFrom, setDragFrom] = useState<number | null>(null);
   const close = useCallback(() => setAnchor(null), []);
@@ -150,6 +159,17 @@ export function UpNext() {
             Clear
           </button>
         )}
+        {sleep.mode !== 'off' && (
+          <span className="inline-flex items-center gap-1 rounded-pill bg-key/15 px-2 py-0.5 type-footnote tabular-nums text-key">
+            <Clock size={11} />
+            {sleep.mode === 'afterTrack'
+              ? 'After track'
+              : `${Math.floor(sleep.remainingSec / 60)}:${String(sleep.remainingSec % 60).padStart(2, '0')}`}
+          </span>
+        )}
+        <Link to="/equalizer" className={square} aria-label="Equalizer" title="Audio Equalizer & DSP">
+          <SlidersHorizontal size={15} />
+        </Link>
         <button
           className={square}
           aria-label="AutoPlay"
@@ -170,9 +190,50 @@ export function UpNext() {
                 {seconds === 0 ? 'Off' : `${seconds} seconds`}
               </MenuItem>
             ))}
+            <MenuSeparator />
+            <MenuHeader>Playback Speed</MenuHeader>
+            {[0.75, 1.0, 1.25, 1.5, 2.0].map((sp) => (
+              <MenuItem key={sp} checked={Math.abs(playbackSpeed - sp) < 0.01} onSelect={() => (close(), setSetting('playbackSpeed', sp))}>
+                {sp}×
+              </MenuItem>
+            ))}
+            <MenuSeparator />
+            <MenuHeader>Sleep Timer</MenuHeader>
+            <MenuItem checked={sleep.mode === 'off'} onSelect={() => (close(), sleep.cancel())}>Off</MenuItem>
+            {[15, 30, 45, 60].map((m) => (
+              <MenuItem key={m} onSelect={() => (close(), sleep.setMinutes(m))}>{m} minutes</MenuItem>
+            ))}
+            <MenuItem checked={sleep.mode === 'afterTrack'} onSelect={() => (close(), sleep.setAfterCurrentTrack())}>
+              End of current track
+            </MenuItem>
+            <MenuSeparator />
+            <MenuItem checked={showNerdStats} onSelect={() => (close(), setSetting('showNerdStats', !showNerdStats))}>
+              Stats for Nerds
+            </MenuItem>
           </Menu>
         )}
       </div>
+      {showNerdStats && (
+        <div className="mx-4 mb-2 rounded-[10px] border border-separator bg-quinary px-3 py-2 type-footnote text-secondary">
+          <div className="flex justify-between">
+            <span>Source / Transport</span>
+            <span className="font-mono text-primary">{nerd.client} · {nerd.transportMode}</span>
+          </div>
+          <div className="flex justify-between">
+            <span>Codec / Bitrate</span>
+            <span className="font-mono text-primary">
+              {nerd.codec} {nerd.bitrateKbps ? `· ${nerd.bitrateKbps} kbps` : ''}
+            </span>
+          </div>
+          <div className="flex justify-between">
+            <span>Sample Rate / Latency</span>
+            <span className="font-mono text-primary">
+              {nerd.sampleRateHz ? `${nerd.sampleRateHz} Hz` : '—'} {nerd.latencyMs !== null ? `· ${nerd.latencyMs} ms` : ''}
+            </span>
+          </div>
+          <div className="truncate text-tertiary">Automix: {nerd.automixStatus}</div>
+        </div>
+      )}
       {playingFrom && <p className="truncate px-5 pb-2 type-callout text-secondary">Playing from {playingFrom}</p>}
 
       {upcoming.length === 0 ? (

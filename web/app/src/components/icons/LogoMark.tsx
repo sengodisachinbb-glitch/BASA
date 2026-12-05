@@ -1,16 +1,24 @@
-import markSvg from '@/assets/logo-mark.svg?raw';
+import icLogoUrl from '@/assets/ic-logo.webp';
 
-// BitChord's mark, the same file the desktop app ships, recoloured to
-// currentColor so it follows the text colour it sits in.
-const markup = markSvg.replace(/width="\d+" height="\d+"/, 'width="100%" height="100%"');
-
-export function LogoMark({ size = 20, className }: { size?: number; className?: string }) {
+/**
+ * BASA's signature full-color glowing emblem (`ic_logo.webp` from sharedUi),
+ * preserving the 450:560 aspect ratio from commit c9cc4e6 / ea0c292.
+ */
+export function LogoMark({ size = 22, className }: { size?: number; className?: string }) {
   return (
-    <span
+    <img
+      src={icLogoUrl}
+      alt=""
       aria-hidden="true"
+      draggable={false}
       className={className}
-      style={{ display: 'inline-flex', width: size, height: (size * 560) / 450 }}
-      dangerouslySetInnerHTML={{ __html: markup }}
+      style={{
+        display: 'inline-block',
+        width: size,
+        height: Math.round((size * 560) / 450),
+        objectFit: 'contain',
+        borderRadius: Math.max(4, Math.round(size * 0.2)),
+      }}
     />
   );
 }

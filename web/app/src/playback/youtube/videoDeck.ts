@@ -1,7 +1,14 @@
 import shaka from 'shaka-player/dist/shaka-player.compiled';
 import { getVideoElement, useVideo } from '@/state/video';
 import { trackLog } from '../trackLog';
-import type { YouTubeEngine } from './engine';
+import type { VideoStream } from './engine';
+
+export interface VideoStreamProvider {
+  videoStream(): Promise<VideoStream | null>;
+}
+
+let player: shaka.Player | null = null;
+let source: { engine: VideoStreamProvider; audio: HTMLAudioElement } | null = null;
 
 /**
  * A music video's picture, as Apple Music plays one: a second Shaka player,
@@ -16,8 +23,6 @@ const SEEK_DRIFT_SEC = 0.35;
 const IGNORE_DRIFT_SEC = 0.02;
 const SYNC_EVERY_MS = 250;
 
-let player: shaka.Player | null = null;
-let source: { engine: YouTubeEngine; audio: HTMLAudioElement } | null = null;
 /** The video whose manifest is loaded (or loading) in the picture player. */
 let loaded: string | null = null;
 let generation = 0;
@@ -49,7 +54,7 @@ async function ensurePlayer(): Promise<shaka.Player> {
 }
 
 /** The deck in front changed track, or recovered it: show its picture, if it has one. */
-export function followVideo(engine: YouTubeEngine, audio: HTMLAudioElement): void {
+export function followVideo(engine: VideoStreamProvider, audio: HTMLAudioElement): void {
   source = { engine, audio };
   listen(audio);
   void refresh();
@@ -79,6 +84,35 @@ async function refresh(): Promise<void> {
   loaded = stream.videoId;
   const video = getVideoElement();
   try {
+    if (stream.manifest.startsWith('DIRECT_URL:')) {
+      video.src = stream.manifest.slice('DIRECT_URL:'.length);
+      video.currentTime = wanted!.audio.currentTime;
+      if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
+        await new Promise<void>((resolve, reject) => {
+          const onOk = () => {
+            cleanup();
+            resolve();
+          };
+          const onErr = () => {
+            cleanup();
+            reject(new Error('Direct video failed to load'));
+          };
+          const cleanup = () => {
+            video.removeEventListener('loadeddata', onOk);
+            video.removeEventListener('error', onErr);
+          };
+          video.addEventListener('loadeddata', onOk, { once: true });
+          video.addEventListener('error', onErr, { once: true });
+        });
+      }
+      if (run !== generation) return;
+      trackLog.i('video: direct stream', stream.videoId);
+      useVideo.setState({ videoId: stream.videoId, aspect: stream.aspect });
+      sync();
+      timer ??= setInterval(sync, SYNC_EVERY_MS);
+      return;
+    }
+
     const shakaPlayer = await ensurePlayer();
     await shakaPlayer.load(`data:application/dash+xml;base64,${btoa(stream.manifest)}`, wanted!.audio.currentTime, 'application/dash+xml');
     if (run !== generation) return;
@@ -104,7 +138,13 @@ async function unload(): Promise<void> {
   timer = null;
   loaded = null;
   useVideo.setState({ videoId: null });
-  await player?.unload().catch(() => {});
+  if (player) await player.unload().catch(() => {});
+  const video = getVideoElement();
+  if (video.getAttribute('src')) {
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+  }
 }
 
 function listen(audio: HTMLAudioElement) {

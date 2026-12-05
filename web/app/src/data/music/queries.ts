@@ -7,9 +7,8 @@ import {
   type InfiniteData,
 } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
-import type { DetectedExtension } from '@bitchord/shared/bridge';
-import { extensionQueryKey, useExtension } from '@/extension/useExtension';
 import { useYtAuth, ytAuthSnapshot } from '@/extension/useYtAuth';
+import { apiFetch } from '@/lib/apiClient';
 import { queryClient } from '@/lib/queryClient';
 import {
   addToPlaylist,
@@ -33,10 +32,6 @@ import {
 } from './api';
 import { isLibrarySection, LIKED_MUSIC_PLAYLIST, type LibrarySection } from './library';
 import type { AlbumPage, BrowseLink, BrowsePage, HeaderInfo, PlaylistPage, Shelf, Track } from './types';
-
-// TanStack Query for every browse request (prompt §1: caching, dedupe,
-// retries). YouTube requests need the extension, so every query waits for it;
-// pages render their install prompt instead when it's missing.
 
 const STALE = 10 * 60_000;
 
@@ -85,51 +80,37 @@ export const playlistQuery = (id: string) =>
     staleTime: STALE,
   });
 
-/** True once the extension has answered; queries wait on it. */
+/** Always ready: standalone BASA backend supplies the InnerTube gateway whenever extension isn't present. */
 export function useYouTubeReady(): { ready: boolean; missing: boolean } {
-  const extension = useExtension();
-  return {
-    ready: extension.state === 'present' && extension.extension.info.capabilities.includes('yt'),
-    missing: extension.state === 'missing',
-  };
+  return { ready: true, missing: false };
 }
 
 export function useAlbum(id: string) {
-  const { ready } = useYouTubeReady();
-  return useQuery({ ...albumQuery(id), enabled: ready });
+  return useQuery({ ...albumQuery(id) });
 }
 export function useArtist(id: string) {
-  const { ready } = useYouTubeReady();
-  return useQuery({ ...artistQuery(id), enabled: ready });
+  return useQuery({ ...artistQuery(id) });
 }
 export function useExplore() {
-  const { ready } = useYouTubeReady();
-  return useQuery({ ...exploreQuery(), enabled: ready });
+  return useQuery({ ...exploreQuery() });
 }
 export function useCategories() {
-  const { ready } = useYouTubeReady();
-  return useQuery({ ...categoriesQuery(), enabled: ready });
+  return useQuery({ ...categoriesQuery() });
 }
 export function useSearch(query: string) {
-  const { ready } = useYouTubeReady();
-  return useQuery({ ...searchQuery(query), enabled: ready && query.trim().length > 0 });
+  return useQuery({ ...searchQuery(query), enabled: query.trim().length > 0 });
 }
 export function useBrowse(link: BrowseLink) {
-  const { ready } = useYouTubeReady();
-  return useQuery({ ...browseQuery(link), enabled: ready });
+  return useQuery({ ...browseQuery(link) });
 }
 export function useHome() {
-  const { ready } = useYouTubeReady();
-  return useInfiniteQuery({ ...homeQuery(), enabled: ready });
+  return useInfiniteQuery({ ...homeQuery() });
 }
 export function usePlaylist(id: string) {
-  const { ready } = useYouTubeReady();
-  return useInfiniteQuery({ ...playlistQuery(id), enabled: ready });
+  return useInfiniteQuery({ ...playlistQuery(id) });
 }
 
-/** Typeahead: debounced, and anonymous like the app's (Innertube.searchTypeahead). */
 export function useSuggestions(input: string) {
-  const { ready } = useYouTubeReady();
   const [debounced, setDebounced] = useState(input);
   useEffect(() => {
     const timer = setTimeout(() => setDebounced(input.trim()), 150);
@@ -138,20 +119,17 @@ export function useSuggestions(input: string) {
   return useQuery({
     queryKey: ['music', 'suggestions', debounced],
     queryFn: () => fetchSuggestions(debounced),
-    enabled: ready && debounced.length > 0,
+    enabled: debounced.length > 0,
     staleTime: STALE,
     placeholderData: (previous) => previous,
   });
 }
 
-/** Warms the first query of a page, for links' hover/focus prefetch (prompt §3). */
 export function prefetchPageData(pathname: string): void {
-  const detected = queryClient.getQueryData<DetectedExtension | null>(extensionQueryKey);
-  if (!detected?.info.capabilities.includes('yt')) return;
   const [, kind, id] = pathname.split('/');
   if (!id) {
     if (kind === 'home') void queryClient.prefetchInfiniteQuery(homeQuery());
-    if (kind === 'new') void queryClient.prefetchQuery(exploreQuery());
+    if (kind === 'new' || kind === 'explore') void queryClient.prefetchQuery(exploreQuery());
     return;
   }
   const decoded = decodeURIComponent(id);
@@ -163,9 +141,6 @@ export function prefetchPageData(pathname: string): void {
   }
 }
 
-// ---- Signed in (prompt §5.3) ------------------------------------------------------
-
-/** True when YouTube requests are made as the user (the extension reports a chosen channel). */
 export function useSignedIn(): boolean {
   const auth = useYtAuth();
   return auth.state === 'ready' && auth.auth.signedIn;
@@ -178,41 +153,35 @@ export const libraryQuery = (section: LibrarySection) =>
     queryFn: ({ pageParam }: { pageParam: LibraryPageParam }) => (pageParam ? pageParam() : fetchLibrary(section)),
     initialPageParam: null as LibraryPageParam,
     getNextPageParam: (last) => last.next ?? undefined,
-    staleTime: 2 * 60_000,
+    staleTime: 60_000,
   });
 
 export function useLibrary(section: LibrarySection) {
-  const signedIn = useSignedIn();
-  return useInfiniteQuery({ ...libraryQuery(section), enabled: signedIn });
+  return useInfiniteQuery({ ...libraryQuery(section) });
 }
 
-/** The sidebar's playlist list. */
 export function useLibraryPlaylists() {
-  const signedIn = useSignedIn();
   return useQuery({
     queryKey: ['music', 'library', 'sidebar-playlists'],
     queryFn: fetchLibraryPlaylists,
-    enabled: signedIn,
-    staleTime: 2 * 60_000,
+    staleTime: 60_000,
   });
 }
 
 const likeKey = (videoId: string) => ['music', 'like', videoId] as const;
 
 export function useLikeStatus(videoId: string | null) {
-  const signedIn = useSignedIn();
   return useQuery({
     queryKey: likeKey(videoId ?? ''),
     queryFn: () => fetchLikeStatus(videoId!),
-    enabled: signedIn && !!videoId,
+    enabled: !!videoId,
     staleTime: 5 * 60_000,
   });
 }
 
-/** Like or unlike, shown at once and put back if YouTube refuses. */
 export function useSetLiked() {
   return useMutation({
-    mutationFn: ({ videoId, liked }: { videoId: string; liked: boolean }) => setTrackLiked(videoId, liked),
+    mutationFn: ({ videoId, liked, track }: { videoId: string; liked: boolean; track?: Track }) => setTrackLiked(videoId, liked, track),
     onMutate: ({ videoId, liked }) => {
       const previous = queryClient.getQueryData<LikeStatus>(likeKey(videoId));
       queryClient.setQueryData<LikeStatus>(likeKey(videoId), liked ? 'LIKE' : 'INDIFFERENT');
@@ -227,7 +196,6 @@ export function useSetLiked() {
   });
 }
 
-/** Writes an album's or playlist's "in library" state into whichever cached page shows it. */
 function markSaved(playlistId: string, saved: boolean) {
   const apply = <T extends { library: HeaderInfo['library'] }>(page: T | null | undefined): T | null | undefined =>
     page?.library?.playlistId === playlistId ? { ...page, library: { playlistId, saved } } : page;
@@ -237,7 +205,6 @@ function markSaved(playlistId: string, saved: boolean) {
   );
 }
 
-/** "Add to Library" on an album or playlist header. */
 export function useSetListSaved() {
   return useMutation({
     mutationFn: ({ playlistId, saved }: { playlistId: string; saved: boolean }) => setListSaved(playlistId, saved),
@@ -250,21 +217,58 @@ export function useSetListSaved() {
 }
 
 export function usePlaylistOptions(videoId: string, enabled: boolean) {
-  const signedIn = useSignedIn();
   return useQuery({
     queryKey: ['music', 'playlist-options', videoId],
     queryFn: () => fetchPlaylistOptions(videoId),
-    enabled: signedIn && enabled,
+    enabled,
     staleTime: 0,
   });
 }
 
 export function useAddToPlaylist() {
   return useMutation({
-    mutationFn: ({ playlistId, videoId }: { playlistId: string; videoId: string }) => addToPlaylist(playlistId, videoId),
+    mutationFn: ({ playlistId, videoId, track }: { playlistId: string; videoId: string; track?: Track }) =>
+      addToPlaylist(playlistId, videoId, track),
     onSettled: (_data, _error, { playlistId }) => {
       void queryClient.invalidateQueries({ queryKey: ['music', 'playlist', playlistId] });
       void queryClient.invalidateQueries({ queryKey: ['music', 'playlist', `VL${playlistId.replace(/^VL/, '')}`] });
+      void queryClient.invalidateQueries({ queryKey: ['music', 'library', 'sidebar-playlists'] });
+    },
+  });
+}
+
+export function useCreateLocalPlaylist() {
+  return useMutation({
+    mutationFn: ({ title, description, tracks }: { title: string; description?: string; tracks?: Track[] }) =>
+      apiFetch<{ playlist: { id: string; title: string } }>('/api/library/playlists', {
+        method: 'POST',
+        body: JSON.stringify({ title, description, tracks }),
+      }),
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: ['music', 'library'] });
+    },
+  });
+}
+
+export function useUpdateLocalPlaylist() {
+  return useMutation({
+    mutationFn: ({ id, title, description, isPinned }: { id: string; title?: string; description?: string; isPinned?: boolean }) =>
+      apiFetch(`/api/library/playlists/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ title, description, isPinned }),
+      }),
+    onSettled: (_d, _e, { id }) => {
+      void queryClient.invalidateQueries({ queryKey: ['music', 'playlist', id] });
+      void queryClient.invalidateQueries({ queryKey: ['music', 'library'] });
+    },
+  });
+}
+
+export function useDeleteLocalPlaylist() {
+  return useMutation({
+    mutationFn: (id: string) => apiFetch(`/api/library/playlists/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: ['music', 'library'] });
     },
   });
 }

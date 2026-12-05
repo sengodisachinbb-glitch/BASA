@@ -754,3 +754,24 @@ export async function genius(q: LyricsQuery): Promise<Parsed | null> {
   }
   return null;
 }
+
+export async function simpmusic(q: LyricsQuery): Promise<Parsed | null> {
+  if (!/^[A-Za-z0-9_-]{11}$/.test(q.videoId)) return null;
+  const resp = await fetch(`/api/lyrics/simpmusic?videoId=${encodeURIComponent(q.videoId)}`, { credentials: 'include' }).catch(
+    () => null,
+  );
+  if (!resp || !resp.ok) return null;
+  const payload = (await resp.json()) as { data?: { data?: { syncedLyrics?: string; plainLyrics?: string }[] } | null };
+  const hit = payload.data?.data?.[0];
+  if (!hit) return null;
+  if (hit.syncedLyrics?.trim()) return fromLines(parseLrc(hit.syncedLyrics));
+  if (hit.plainLyrics?.trim()) {
+    const pseudo = hit.plainLyrics
+      .split('\n')
+      .filter((l) => l.trim())
+      .map((l) => `[00:00.00] ${l}`)
+      .join('\n');
+    return fromLines(parseLrc(pseudo));
+  }
+  return null;
+}

@@ -97,9 +97,9 @@ export function LyricsSettings({ onClose }: { onClose: () => void }) {
             </span>
           </label>
 
-          <h3 className={section}>Extension access</h3>
+          <h3 className={section}>Provider access</h3>
           {granted === null ? (
-            <p className={note}>KuGou, Musixmatch, Genius and PaxSenix need the BitChord extension.</p>
+            <p className={note}>All lyric providers (LRCLIB, Better Lyrics, KuGou, Musixmatch, Genius, PaxSenix, SimpMusic) are routed automatically via the BASA server proxy.</p>
           ) : missing.length ? (
             <div className="flex items-center gap-3">
               <p className={note}>

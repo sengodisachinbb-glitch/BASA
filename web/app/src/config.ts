@@ -1,11 +1,9 @@
-/** Build-time configuration, from Vite's `VITE_*` environment variables. */
+/** Build-time & runtime configuration for BASA 2.0 Web. */
 export const config = {
-  /** Pinned in development by the manifest `key` (web/extension/wxt.config.ts). */
-  chromiumExtensionId: import.meta.env.VITE_EXTENSION_ID_CHROMIUM || DEV_EXTENSION_ID,
-  /** The extension packages (web/extension: `pnpm package` copies them into public/downloads). */
-  extensionChromeUrl: import.meta.env.VITE_EXTENSION_CHROME_URL || '/downloads/bitchord-extension-chrome.zip',
-  extensionFirefoxUrl: import.meta.env.VITE_EXTENSION_FIREFOX_URL || '/downloads/bitchord-extension-firefox.zip',
-  /** The version the zips above hold, for the "update available" notice. */
+  chromiumExtensionId: import.meta.env.VITE_EXTENSION_ID_CHROMIUM || (typeof DEV_EXTENSION_ID !== 'undefined' ? DEV_EXTENSION_ID : ''),
+  extensionChromeUrl: import.meta.env.VITE_EXTENSION_CHROME_URL || '/downloads/basa-extension-chrome.zip',
+  extensionFirefoxUrl: import.meta.env.VITE_EXTENSION_FIREFOX_URL || '/downloads/basa-extension-firefox.zip',
   extensionManifestUrl: import.meta.env.VITE_EXTENSION_MANIFEST_URL || '/downloads/extension.json',
-  androidAppUrl: import.meta.env.VITE_ANDROID_APP_URL || 'https://github.com/kushagrasinghx/BitChord/releases/latest',
+  repoUrl: 'https://github.com/sengodisachinbb-glitch/BASA2.0',
+  androidAppUrl: import.meta.env.VITE_ANDROID_APP_URL || 'https://github.com/sengodisachinbb-glitch/BASA2.0/releases/latest',
 } as const;

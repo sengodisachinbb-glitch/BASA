@@ -1,14 +1,11 @@
 import type { Innertube, Types } from 'youtubei.js/web';
+import type { DetectedExtension } from '@basa/shared/bridge';
 import { getBridge } from '@/extension/bridge';
+import { extensionQueryKey } from '@/extension/useExtension';
 import { ensureYtAuth, identityOf, noteMusicIdentity } from '@/extension/useYtAuth';
+import { queryClient } from '@/lib/queryClient';
 import { trackLog } from '../trackLog';
 
-/**
- * The page's YouTube.js instance, created on first use (YouTube.js is large,
- * prompt §3). All of its requests leave from the browser itself; the
- * extension's declarativeNetRequest rules supply the YouTube headers
- * (web/extension/lib/rules.ts).
- */
 let instance: Promise<Innertube> | null = null;
 
 export function getInnertube(): Promise<Innertube> {
@@ -19,20 +16,11 @@ export function getInnertube(): Promise<Innertube> {
   return instance;
 }
 
-/**
- * A second instance for signed-in requests (prompt §5.3). Its InnerTube calls
- * go through the extension (`yt.fetch` with `auth`), which adds the user's
- * session; everything else (the session bootstrap, the player script) loads
- * like the anonymous instance's. The page never holds a cookie, so YouTube.js
- * is told it is signed in rather than given one.
- */
 let signedInstance: Promise<Innertube> | null = null;
 
 export function getSignedInnertube(): Promise<Innertube> {
   signedInstance ??= create(signedFetch).then(
     (yt) => {
-      // Lifts YouTube.js's "must be signed in" checks (library pages). With
-      // no cookie and no OAuth token it adds no credentials of its own.
       yt.session.logged_in = true;
       return yt;
     },
@@ -44,34 +32,59 @@ export function getSignedInnertube(): Promise<Innertube> {
   return signedInstance;
 }
 
-/** The instance browse requests should use: signed in when the user is, anonymous otherwise. */
 export async function getMusicClient(): Promise<Innertube> {
   const auth = await ensureYtAuth().catch(() => null);
-  // A failed auth read browses anonymously, and says so, so the answer that
-  // does come later reloads what was read meanwhile (useYtAuth.adopt).
   noteMusicIdentity(auth ? identityOf(auth) : 'anonymous');
   return auth?.signedIn ? getSignedInnertube() : getInnertube();
 }
 
-const YOUTUBE_HOSTS = new Set(['music.youtube.com', 'www.youtube.com', 'youtube.com']);
-
-/** Headers a page may send without triggering a CORS preflight. */
+const YOUTUBE_HOSTS = new Set(['music.youtube.com', 'www.youtube.com', 'youtube.com', 'www.gstatic.com']);
 const SAFELISTED = new Set(['accept', 'accept-language', 'content-language']);
 
-/**
- * youtubei answers CORS preflights with 400 (measured; web/fixtures/README.md),
- * so InnerTube calls must be "simple" requests: a text/plain body and no
- * custom headers. youtubei parses the JSON body regardless of the declared
- * type, and everything the dropped headers carried (client name and version,
- * visitor data) is also in the body's `context.client`. Origin, Referer and
- * X-Origin are added by the extension's rule.
- */
+function decodeBase64(base64: string): Uint8Array<ArrayBuffer> {
+  return Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+}
+
+async function backendYouTubeFetch(url: URL, init?: RequestInit, request?: Request | null): Promise<Response> {
+  const method = (init?.method ?? request?.method ?? 'GET').toUpperCase() === 'POST' ? 'POST' : 'GET';
+  const headers: Record<string, string> = {};
+  new Headers(init?.headers ?? request?.headers).forEach((v, k) => (headers[k] = v));
+  let body = init?.body ?? undefined;
+  if (body === undefined && request && method === 'POST') body = await request.text();
+  if (body != null && typeof body !== 'string') body = await new Response(body).text();
+
+  const res = await fetch('/api/ytmusic/bridge', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: url.toString(), method, headers, ...(typeof body === 'string' && { body }) }),
+    signal: init?.signal ?? request?.signal ?? null,
+  });
+  if (!res.ok) return new Response(await res.text(), { status: res.status });
+  const data = (await res.json()) as {
+    status: number;
+    headers: Record<string, string>;
+    body: string;
+    bodyEncoding: 'text' | 'base64';
+  };
+  const payload = data.bodyEncoding === 'base64' ? decodeBase64(data.body) : data.body;
+  return new Response(data.status === 204 || data.status === 304 ? null : payload, {
+    status: data.status,
+    headers: data.headers,
+  });
+}
+
 async function simpleRequestFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const request = input instanceof Request ? input : null;
   const url = new URL(request ? request.url : input.toString());
 
   if (!YOUTUBE_HOSTS.has(url.hostname) || url.pathname.startsWith('/api/jnn/')) {
     return fetch(input, init);
+  }
+
+  // Without the browser extension installed, route YouTube InnerTube/player/sw_data calls through BASA's backend gateway
+  const ext = queryClient.getQueryData<DetectedExtension | null>(extensionQueryKey);
+  if (!getBridge() || !ext?.info.capabilities.includes('yt')) {
+    return backendYouTubeFetch(url, init, request);
   }
 
   const method = init?.method ?? request?.method ?? 'GET';
@@ -92,7 +105,6 @@ async function simpleRequestFetch(input: RequestInfo | URL, init?: RequestInit):
     headers,
     body: body ?? null,
     signal: init?.signal ?? request?.signal ?? null,
-    // Anonymous: the user's YouTube cookies never ride along on page requests.
     credentials: 'omit',
   });
 }
@@ -101,18 +113,14 @@ function isInnertubeCall(url: URL): boolean {
   return (url.hostname === 'music.youtube.com' || url.hostname === 'www.youtube.com') && url.pathname.startsWith('/youtubei/');
 }
 
-function decodeBase64(base64: string): Uint8Array<ArrayBuffer> {
-  return Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
-}
-
-/** InnerTube calls through the extension, signed as the chosen channel; the rest as simpleRequestFetch. */
 async function signedFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const request = input instanceof Request ? input : null;
   const url = new URL(request ? request.url : input.toString());
   if (!isInnertubeCall(url)) return simpleRequestFetch(input, init);
 
   const bridge = getBridge();
-  if (!bridge) throw new Error('Signed-in requests need the BitChord extension');
+  if (!bridge) return backendYouTubeFetch(url, init, request);
+
   const method = (init?.method ?? request?.method ?? 'GET').toUpperCase() as 'GET' | 'POST';
   const headers: Record<string, string> = {};
   new Headers(init?.headers ?? request?.headers).forEach((value, key) => (headers[key] = value));
@@ -145,8 +153,6 @@ async function create(fetch: typeof globalThis.fetch = simpleRequestFetch): Prom
   const started = performance.now();
   const { Innertube, Platform, UniversalCache } = await import('youtubei.js/web');
 
-  // Runs the player's signature and n-parameter functions, which YouTube.js
-  // extracts from YouTube's player script (as Kira does).
   Platform.shim.eval = async (data: Types.BuildScriptResult, env: Record<string, Types.VMPrimative>) => {
     const properties: string[] = [];
     if (env.n) properties.push(`n: exportedVars.nFunction(${JSON.stringify(env.n)})`);
@@ -168,9 +174,6 @@ async function create(fetch: typeof globalThis.fetch = simpleRequestFetch): Prom
     );
     return yt;
   } catch (error) {
-    // YouTube.js falls back to a locally generated session when /sw.js_data
-    // fails on the very first run, and those sessions fail playback later.
-    // Dropping its cache makes the next start retry for real (Kira does this).
     if (firstRun) indexedDB.deleteDatabase('youtubei.js');
     trackLog.e(`InnerTube failed to start: ${String(error)}`);
     throw error;

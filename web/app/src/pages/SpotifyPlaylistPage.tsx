@@ -25,14 +25,10 @@ import { detailFooter } from './pageStyles';
  */
 export default function SpotifyPlaylistPage() {
   const id = decodeURIComponent(useParams().id ?? '');
-  const extension = useExtension();
-  const signedIn = useSpotifySignedIn();
   const info = useSpotifyPlaylistInfo(id);
   const rows = useSpotifyRows(id);
   usePageTint(useArtworkColor(info.data?.imageUrl));
 
-  if (extension.state === 'missing') return <NeedsExtension what="your Spotify playlists" />;
-  if (!signedIn) return <EmptyState title="Sign in to Spotify" detail="Open Spotify in the sidebar to connect your account." />;
   if (rows.status === 'error' && !rows.rows.length) return <LoadError error={rows.error} onRetry={rows.retry} />;
   if (!info.data || (rows.status === 'loading' && !rows.rows.length)) return <PlaylistSkeleton />;
 
@@ -77,23 +73,21 @@ export default function SpotifyPlaylistPage() {
 
 /** Keeps the matched songs as a private YouTube Music playlist; asks once before writing to the account. */
 function ImportButton({ title, videoIds, ready }: { title: string; videoIds: string[]; ready: boolean }) {
-  const ytSignedIn = useSignedIn();
   const navigate = useNavigate();
   const [confirming, setConfirming] = useState(false);
   const create = useMutation({
-    mutationFn: () => createPlaylist(title, videoIds, 'Imported from Spotify with BitChord'),
-    onSuccess: (playlistId) => navigate(`/playlist/${encodeURIComponent(`VL${playlistId}`)}`),
+    mutationFn: () => createPlaylist(title, videoIds, 'Imported from Spotify into BASA'),
+    onSuccess: (playlistId) => navigate(`/playlist/${encodeURIComponent(playlistId.startsWith('pl-') ? playlistId : `VL${playlistId}`)}`),
   });
-  if (!ytSignedIn) return null;
   const label = !ready
-    ? 'Import to YouTube Music (matching…)'
+    ? 'Import to BASA Playlist (matching…)'
     : create.isPending
       ? 'Importing…'
       : create.isError
         ? 'Import failed. Try again'
         : confirming
-          ? `Make a private playlist of ${videoIds.length} songs?`
-          : 'Import to YouTube Music';
+          ? `Save playlist of ${videoIds.length} songs?`
+          : 'Import to Library';
   return (
     <button
       className={confirming ? detailButton.pill : detailButton.circle}

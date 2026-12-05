@@ -12,6 +12,7 @@ import {
   UpNextIcon,
   VolumeIcon,
 } from '@/components/icons/Transport';
+import { Artwork } from '@/components/music/Artwork';
 import { FavoriteButton } from '@/components/music/FavoriteButton';
 import { useLyrics } from '@/lyrics/useLyrics';
 import { usePlayer } from '@/state/player';
@@ -19,11 +20,9 @@ import { useUi } from '@/state/ui';
 import { Lcd } from './Lcd';
 
 const control = 'grid place-items-center rounded-[6px] disabled:opacity-40';
-// Shuffle and repeat: secondary, and the key colour when on, as Apple's toggles.
 const toggle = `${control} size-7 text-secondary aria-pressed:text-key`;
 const transport = `${control} size-7 text-primary`;
 const action = 'grid h-7 w-6 place-items-center rounded-[4px] text-primary aria-pressed:text-key';
-// The actions the volume level slides in over: they fade out while it's open.
 const fading = `${action} transition-opacity group-data-volume-open/actions:pointer-events-none group-data-volume-open/actions:opacity-0`;
 
 const slider = [
@@ -36,10 +35,6 @@ const slider = [
   '[&::-moz-range-thumb]:size-3 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:border-0 [&::-moz-range-thumb]:bg-white [&::-moz-range-thumb]:shadow-[0_0_2px_#0006]',
 ].join(' ');
 
-/**
- * Apple's volume control: the speaker mutes, and hovering it slides the level
- * in where the other actions were (they fade out while it's open).
- */
 function VolumeControl({ open, onOpen }: { open: boolean; onOpen: () => void }) {
   const volume = usePlayer((s) => s.volume);
   const muted = usePlayer((s) => s.muted);
@@ -75,14 +70,17 @@ function VolumeControl({ open, onOpen }: { open: boolean; onOpen: () => void }) 
   );
 }
 
-/** The floating glass player pill (report §1). */
+/** Floating glass player pill on desktop/tablet AND glass MiniPlayer on mobile (<484px). */
 export function PlayerBar() {
   const sidePanel = useUi((s) => s.sidePanel);
   const toggleSidePanel = useUi((s) => s.toggleSidePanel);
+  const setFullScreen = useUi((s) => s.setFullScreen);
   const lyrics = useLyrics();
   const hasLyrics = !!lyrics.data || sidePanel === 'lyrics';
-  const hasTrack = usePlayer((s) => s.nowPlaying !== null);
-  const videoId = usePlayer((s) => s.nowPlaying?.videoId ?? null);
+  const nowPlaying = usePlayer((s) => s.nowPlaying);
+  const activeTrack = usePlayer((s) => s.queue[s.index]?.track ?? null);
+  const hasTrack = nowPlaying !== null;
+  const videoId = nowPlaying?.videoId ?? null;
   const playing = usePlayer((s) => s.status === 'playing' || s.status === 'buffering');
   const hasNext = usePlayer((s) => s.index + 1 < s.queue.length || s.repeat !== 'off' || (s.autoplay && s.index >= 0));
   const shuffle = usePlayer((s) => s.shuffle);
@@ -91,75 +89,107 @@ export function PlayerBar() {
   const [volumeOpen, setVolumeOpen] = useState(false);
 
   return (
-    // The side panel overlays the page; the pill re-centres in what's left.
-    <div
-      className="pointer-events-none absolute right-0 bottom-(--player-bottom-offset) left-(--web-navigation-width) z-[calc(var(--z-web-chrome)-1)] flex justify-center px-5 transition-[padding-inline-end] duration-(--duration-panel) ease-panel data-[panel-open=true]:pe-[calc(var(--side-panel-width)+20px)] max-sm:hidden"
-      data-panel-open={sidePanel !== null}
-    >
+    <>
+      {/* Desktop / Tablet Floating Pill */}
       <div
-        className="glass-pill group/pill pointer-events-auto relative grid h-(--player-pill-height) w-[min(668px,100%)] grid-cols-[184px_minmax(180px,427px)_minmax(57px,auto)] items-center rounded-pill px-4"
-        role="region"
-        aria-label="Player"
+        className="pointer-events-none absolute right-0 bottom-(--player-bottom-offset) left-(--web-navigation-width) z-[calc(var(--z-web-chrome)-1)] flex justify-center px-5 transition-[padding-inline-end] duration-(--duration-panel) ease-panel data-[panel-open=true]:pe-[calc(var(--side-panel-width)+20px)] max-sm:hidden"
+        data-panel-open={sidePanel !== null}
       >
-        <div className="flex items-center justify-between pr-2">
-          <button className={toggle} aria-label="Shuffle" aria-pressed={shuffle} onClick={toggleShuffle}>
-            <ShuffleIcon size={28} />
-          </button>
-          <div className="flex items-center gap-1.5">
-            <button className={transport} disabled={!hasTrack} aria-label="Previous" onClick={previous}>
-              <BackwardIcon size={26} />
+        <div
+          className="glass-pill group/pill pointer-events-auto relative grid h-(--player-pill-height) w-[min(668px,100%)] grid-cols-[184px_minmax(180px,427px)_minmax(57px,auto)] items-center rounded-pill px-4"
+          role="region"
+          aria-label="Player"
+        >
+          <div className="flex items-center justify-between pr-2">
+            <button className={toggle} aria-label="Shuffle" aria-pressed={shuffle} onClick={toggleShuffle}>
+              <ShuffleIcon size={28} />
             </button>
-            <button className={transport} disabled={!hasTrack} aria-label={playing ? 'Pause' : 'Play'} onClick={togglePlay}>
-              {playing ? <PauseIcon size={28} /> : <PlayIcon size={28} />}
-            </button>
-            <button className={transport} disabled={!hasTrack || !hasNext} aria-label="Next" onClick={next}>
-              <ForwardIcon size={26} />
+            <div className="flex items-center gap-1.5">
+              <button className={transport} disabled={!hasTrack} aria-label="Previous" onClick={previous}>
+                <BackwardIcon size={26} />
+              </button>
+              <button className={transport} disabled={!hasTrack} aria-label={playing ? 'Pause' : 'Play'} onClick={togglePlay}>
+                {playing ? <PauseIcon size={28} /> : <PlayIcon size={28} />}
+              </button>
+              <button className={transport} disabled={!hasTrack || !hasNext} aria-label="Next" onClick={next}>
+                <ForwardIcon size={26} />
+              </button>
+            </div>
+            <button
+              className={toggle}
+              aria-label={repeat === 'one' ? 'Repeat one' : repeat === 'all' ? 'Repeat all' : 'Repeat'}
+              aria-pressed={repeat !== 'off'}
+              onClick={cycleRepeat}
+            >
+              {repeat === 'one' ? <RepeatOneIcon size={28} /> : <RepeatIcon size={28} />}
             </button>
           </div>
-          <button
-            className={toggle}
-            aria-label={repeat === 'one' ? 'Repeat one' : repeat === 'all' ? 'Repeat all' : 'Repeat'}
-            aria-pressed={repeat !== 'off'}
-            onClick={cycleRepeat}
+
+          <div className="h-full min-w-0 px-4">
+            <Lcd />
+          </div>
+
+          <div
+            className="group/actions relative flex items-center justify-end gap-[9px]"
+            data-volume-open={volumeOpen || undefined}
+            onPointerLeave={() => setVolumeOpen(false)}
+            onBlur={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setVolumeOpen(false);
+            }}
           >
-            {repeat === 'one' ? <RepeatOneIcon size={28} /> : <RepeatIcon size={28} />}
-          </button>
-        </div>
-
-        <div className="h-full min-w-0 px-4">
-          <Lcd />
-        </div>
-
-        <div
-          className="group/actions relative flex items-center justify-end gap-[9px]"
-          data-volume-open={volumeOpen || undefined}
-          onPointerLeave={() => setVolumeOpen(false)}
-          onBlur={(e) => {
-            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setVolumeOpen(false);
-          }}
-        >
-          <FavoriteButton videoId={videoId} className={fading} />
-          {hasLyrics && (
+            <FavoriteButton videoId={videoId} track={activeTrack} className={fading} />
+            {hasLyrics && (
+              <button
+                className={fading}
+                aria-label="Lyrics"
+                aria-pressed={sidePanel === 'lyrics'}
+                onClick={() => toggleSidePanel('lyrics')}
+              >
+                {sidePanel === 'lyrics' ? <LyricsActiveIcon size={18} /> : <LyricsIcon size={18} />}
+              </button>
+            )}
             <button
               className={fading}
-              aria-label="Lyrics"
-              aria-pressed={sidePanel === 'lyrics'}
-              onClick={() => toggleSidePanel('lyrics')}
+              aria-label="Up Next"
+              aria-pressed={sidePanel === 'up-next'}
+              onClick={() => toggleSidePanel('up-next')}
             >
-              {sidePanel === 'lyrics' ? <LyricsActiveIcon size={18} /> : <LyricsIcon size={18} />}
+              <UpNextIcon size={18} />
             </button>
-          )}
-          <button
-            className={fading}
-            aria-label="Up Next"
-            aria-pressed={sidePanel === 'up-next'}
-            onClick={() => toggleSidePanel('up-next')}
-          >
-            <UpNextIcon size={18} />
-          </button>
-          <VolumeControl open={volumeOpen} onOpen={() => setVolumeOpen(true)} />
+            <VolumeControl open={volumeOpen} onOpen={() => setVolumeOpen(true)} />
+          </div>
         </div>
       </div>
-    </div>
+
+      {/* Mobile Glass Mini-Player (< 484px) */}
+      {hasTrack && (
+        <div
+          className="pointer-events-auto absolute inset-x-3 bottom-3 z-[calc(var(--z-web-chrome)-1)] hidden h-(--mini-player-height) items-center gap-2.5 rounded-pill px-3 glass-pill max-sm:flex"
+          role="region"
+          aria-label="Mini Player"
+        >
+          <button
+            className="flex min-w-0 flex-1 items-center gap-2.5 text-start"
+            onClick={() => setFullScreen(true)}
+            aria-label="Open Now Playing"
+          >
+            <Artwork src={nowPlaying.artworkUrl} displayWidth={36} radius="50%" />
+            <div className="min-w-0 flex-1">
+              <div className="truncate type-body-emphasized text-primary">{nowPlaying.title || 'Loading…'}</div>
+              <div className="truncate type-callout text-secondary">{nowPlaying.artist || 'BASA'}</div>
+            </div>
+          </button>
+          <div className="flex items-center gap-1">
+            <FavoriteButton videoId={videoId} track={activeTrack} className={action} size={17} />
+            <button className={transport} aria-label={playing ? 'Pause' : 'Play'} onClick={togglePlay}>
+              {playing ? <PauseIcon size={24} /> : <PlayIcon size={24} />}
+            </button>
+            <button className={transport} disabled={!hasNext} aria-label="Next" onClick={next}>
+              <ForwardIcon size={22} />
+            </button>
+          </div>
+        </div>
+      )}
+    </>
   );
 }

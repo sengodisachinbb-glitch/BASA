@@ -1,18 +1,14 @@
-import { ChevronLeft, ChevronRight, ListEnd, ListPlus, ListStart, MoreHorizontal, Star } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Download, Info, ListEnd, ListPlus, ListStart, MoreHorizontal, Star } from 'lucide-react';
 import { useCallback, useState } from 'react';
+import { useNavigate } from 'react-router';
 import { Menu, MenuHeader, MenuItem, MenuSeparator } from '@/components/Menu';
-import {
-  useAddToPlaylist,
-  useLikeStatus,
-  usePlaylistOptions,
-  useSetLiked,
-  useSignedIn,
-} from '@/data/music/queries';
+import { useAddToPlaylist, useLikeStatus, usePlaylistOptions, useSetLiked } from '@/data/music/queries';
 import type { Track } from '@/data/music/types';
+import { cacheTrackOffline } from '@/lib/offlineCache';
 import { usePlayer } from '@/state/player';
 
-function PlaylistChoices({ videoId, onDone, onBack }: { videoId: string; onDone: () => void; onBack: () => void }) {
-  const options = usePlaylistOptions(videoId, true);
+function PlaylistChoices({ track, onDone, onBack }: { track: Track; onDone: () => void; onBack: () => void }) {
+  const options = usePlaylistOptions(track.videoId, true);
   const add = useAddToPlaylist();
   return (
     <>
@@ -33,14 +29,14 @@ function PlaylistChoices({ videoId, onDone, onBack }: { videoId: string; onDone:
       )}
       {options.data?.length === 0 && (
         <MenuItem disabled onSelect={() => {}}>
-          No playlists yet
+          No playlists yet — create one in the sidebar
         </MenuItem>
       )}
       {options.data?.map((option) => (
         <MenuItem
           key={option.playlistId}
           onSelect={() => {
-            add.mutate({ playlistId: option.playlistId, videoId });
+            add.mutate({ playlistId: option.playlistId, videoId: track.videoId, track });
             onDone();
           }}
         >
@@ -51,10 +47,10 @@ function PlaylistChoices({ videoId, onDone, onBack }: { videoId: string; onDone:
   );
 }
 
-/** Favorite and Add to Playlist: the account's actions, signed in only. */
-function AccountItems({ track, onClose, onPlaylists }: { track: Track; onClose: () => void; onPlaylists: () => void }) {
+function LibraryItems({ track, onClose, onPlaylists }: { track: Track; onClose: () => void; onPlaylists: () => void }) {
   const status = useLikeStatus(track.videoId);
   const setLiked = useSetLiked();
+  const navigate = useNavigate();
   const liked = status.data === 'LIKE';
   return (
     <>
@@ -63,7 +59,7 @@ function AccountItems({ track, onClose, onPlaylists }: { track: Track; onClose: 
         icon={<Star size={15} fill={liked ? 'currentColor' : 'none'} />}
         disabled={status.isPending}
         onSelect={() => {
-          setLiked.mutate({ videoId: track.videoId, liked: !liked });
+          setLiked.mutate({ videoId: track.videoId, liked: !liked, track });
           onClose();
         }}
       >
@@ -72,15 +68,32 @@ function AccountItems({ track, onClose, onPlaylists }: { track: Track; onClose: 
       <MenuItem icon={<ListPlus size={15} />} trailing={<ChevronRight size={14} />} onSelect={onPlaylists}>
         Add to Playlist
       </MenuItem>
+      <MenuItem
+        icon={<Download size={15} />}
+        onSelect={() => {
+          void cacheTrackOffline(track);
+          onClose();
+        }}
+      >
+        Save Offline (Cache)
+      </MenuItem>
+      <MenuItem
+        icon={<Info size={15} />}
+        onSelect={() => {
+          onClose();
+          void navigate('/debug');
+        }}
+      >
+        Audio Info &amp; Diagnostics
+      </MenuItem>
     </>
   );
 }
 
 function TrackMenuItems({ track, onClose }: { track: Track; onClose: () => void }) {
   const [view, setView] = useState<'main' | 'playlists'>('main');
-  const signedIn = useSignedIn();
   if (view === 'playlists') {
-    return <PlaylistChoices videoId={track.videoId} onDone={onClose} onBack={() => setView('main')} />;
+    return <PlaylistChoices track={track} onDone={onClose} onBack={() => setView('main')} />;
   }
   const { playNext, addToQueue } = usePlayer.getState();
   return (
@@ -91,15 +104,11 @@ function TrackMenuItems({ track, onClose }: { track: Track; onClose: () => void 
       <MenuItem icon={<ListEnd size={15} />} onSelect={() => (onClose(), addToQueue([track]))}>
         Add to Queue
       </MenuItem>
-      {signedIn && <AccountItems track={track} onClose={onClose} onPlaylists={() => setView('playlists')} />}
+      <LibraryItems track={track} onClose={onClose} onPlaylists={() => setView('playlists')} />
     </>
   );
 }
 
-/**
- * The ⋯ button at the end of a track row (report §14): Play Next and Add to
- * Queue for everyone; Favorite and Add to Playlist signed in.
- */
 export function TrackMenu({ track, className }: { track: Track; className?: string }) {
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const close = useCallback(() => setAnchor(null), []);

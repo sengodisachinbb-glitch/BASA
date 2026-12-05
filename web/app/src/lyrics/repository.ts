@@ -145,6 +145,8 @@ export async function lookupLyrics(track: LyricsTrack, { only, onSource }: Looku
         return providers.youtubeCaptions(query);
       case 'youtube-music':
         return providers.youtubeMusicLyrics(query);
+      case 'simpmusic':
+        return providers.simpmusic(query);
       case 'kugou':
         return providers.kugou(query);
       case 'lrclib':

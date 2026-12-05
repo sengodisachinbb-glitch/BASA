@@ -35,13 +35,12 @@ import {
  * the server's 45 s grace, so a refresh is invisible to everyone else.
  */
 
-export const DEFAULT_SERVER = 'https://api.bitchord.kushagrasingh.in';
+export const DEFAULT_SERVER = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
 export const MAX_UPCOMING = 25;
 const PING_INTERVAL_MS = 15_000;
 const REPORT_INTERVAL_MS = 10_000;
 const KICK_BLOCK_MS = 24 * 60 * 60 * 1000;
 const ACTIVITY_LIMIT = 100;
-/** Failed connects in a row before asking the server whether the membership still exists. */
 const CHECK_AFTER_FAILURES = 3;
 const UNREACHABLE = 'Couldn’t reach the party server.';
 
@@ -147,21 +146,35 @@ async function sha256(value: string): Promise<string> {
   return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-/**
- * Who this device jams as: the YouTube Music account it's signed in with
- * (prompt §8; the phone requires a signed-in account too). The id is a hash of
- * the login and channel, never either of them.
- */
 async function identity(): Promise<Omit<JoinRequest, 'maxMembers' | 'autoplayEnabled'>> {
   const auth = ytAuthSnapshot();
   const active = auth.signedIn ? auth.active : null;
-  if (!active) throw new PartyError('not_signed_in', 'Sign in to YouTube Music to listen together.');
-  const name = partySettings().nickname.trim() || active.name;
+  const savedName = partySettings().nickname.trim();
+  if (active) {
+    return {
+      userId: (await sha256(`${active.authUser}:${active.id}`)).slice(0, 32),
+      deviceId: deviceId(),
+      displayName: savedName || active.name,
+      avatarUrl: active.avatarUrl?.startsWith('http') ? active.avatarUrl : null,
+    };
+  }
+  let fallbackName = savedName || 'BASA Listener';
+  let avatarUrl: string | null = null;
+  try {
+    const me = await fetch('/api/auth/me').then((r) => (r.ok ? r.json() : null)) as {
+      user?: { id?: string; displayName?: string; avatarUrl?: string | null };
+    } | null;
+    if (!savedName && me?.user?.displayName) fallbackName = me.user.displayName;
+    if (me?.user?.avatarUrl?.startsWith('http')) avatarUrl = me.user.avatarUrl;
+  } catch {
+    // Use local device identity cleanly
+  }
+  const devId = deviceId();
   return {
-    userId: (await sha256(`${active.authUser}:${active.id}`)).slice(0, 32),
-    deviceId: deviceId(),
-    displayName: name,
-    avatarUrl: active.avatarUrl?.startsWith('http') ? active.avatarUrl : null,
+    userId: (await sha256(`basa-web:${devId}`)).slice(0, 32),
+    deviceId: devId,
+    displayName: fallbackName,
+    avatarUrl,
   };
 }
 

@@ -1,5 +1,6 @@
 {
-  "name": "@bitchord/app",
+  "name": "@basa/app",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -10,13 +11,14 @@
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
-    "@bitchord/shared": "workspace:*",
+    "@basa/shared": "*",
     "@tanstack/react-query": "^5.104.3",
     "@tanstack/react-virtual": "^3.14.19",
     "@uimaxbai/am-lyrics": "^1.8.2",
     "bgutils-js": "^4.0.3",
     "googlevideo": "^4.1.1",
     "hls.js": "~1.6.19",
+    "idb": "^8.0.3",
     "lucide-react": "^1.57.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
@@ -35,7 +37,6 @@
     "happy-dom": "^21.0.1",
     "tailwindcss": "^4.3.3",
     "typescript": "^7.0.2",
-    "vite": "^8.3.4",
     "vitest": "^5.0.4"
   }
 }

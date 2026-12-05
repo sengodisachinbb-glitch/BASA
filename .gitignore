@@ -48,3 +48,16 @@ AGENTS.md
 *.apk
 *.aab
 _basa_custom_assets/
+
+# Full-stack Web App
+node_modules/
+.env
+.env.local
+dist/
+server/data/*.db*
+server/data/.jwt_secret
+server/data/.token_secret
+server/uploads/
+dist-zip/
+*.tsbuildinfo
+

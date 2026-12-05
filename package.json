@@ -1,0 +1,26 @@
+{
+  "name": "basa-web-fullstack",
+  "version": "2.0.0",
+  "description": "BASA 2.0 — Complete Standalone Full-Stack Web Music Application",
+  "private": true,
+  "type": "module",
+  "license": "GPL-3.0-or-later",
+  "engines": {
+    "node": ">=22"
+  },
+  "workspaces": [
+    "server",
+    "web/shared",
+    "web/app"
+  ],
+  "scripts": {
+    "dev": "node server/index.js --dev",
+    "start": "node server/index.js",
+    "build": "npm --workspace=@basa/shared run typecheck && npm --workspace=@basa/app run build",
+    "preview": "npm run build && npm start",
+    "typecheck": "npm --workspace=@basa/shared run typecheck && npm --workspace=@basa/app run typecheck && npm --workspace=@basa/server run typecheck",
+    "test": "npm --workspace=@basa/shared run test && npm --workspace=@basa/app run test && npm --workspace=@basa/server run test",
+    "db:init": "node server/db/init.js",
+    "zip": "node server/scripts/create-portable-zip.js"
+  }
+}

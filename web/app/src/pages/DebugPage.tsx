@@ -1,6 +1,8 @@
 import { useMemo, useState } from 'react';
 import { PageHeader } from '@/components/PageHeader';
+import { useNerdStats } from '@/playback/audio/nerdStats';
 import { useTrackLog } from '@/playback/trackLog';
+import { useAppSettings } from '@/state/appSettings';
 import { usePlayer } from '@/state/player';
 
 /**
@@ -55,6 +57,8 @@ export default function DebugPage() {
   const clear = useTrackLog((s) => s.clear);
   const playVideo = usePlayer((s) => s.playVideo);
   const nowPlaying = usePlayer((s) => s.nowPlaying);
+  const nerd = useNerdStats();
+  const s = useAppSettings();
 
   const shown = useMemo(
     () =>
@@ -88,6 +92,28 @@ export default function DebugPage() {
           </button>
         </form>
         {nowPlaying?.streamInfo && <p className="mt-2 type-callout text-secondary">{nowPlaying.streamInfo}</p>}
+
+        <h2 className={sectionHeader}>Stats for Nerds & DSP Pipeline</h2>
+        <div className="grid grid-cols-2 gap-2 rounded-[10px] bg-quinary p-3 type-callout sm:grid-cols-4">
+          <div>
+            <div className="text-tertiary">Client / Transport</div>
+            <div className="font-mono text-primary">{nerd.client} ({nerd.transportMode})</div>
+          </div>
+          <div>
+            <div className="text-tertiary">Codec / Bitrate</div>
+            <div className="font-mono text-primary">{nerd.codec} {nerd.bitrateKbps ? `· ${nerd.bitrateKbps}kbps` : ''}</div>
+          </div>
+          <div>
+            <div className="text-tertiary">Audio Engine</div>
+            <div className="font-mono text-primary">{nerd.sampleRateHz ?? 48000} Hz · {nerd.latencyMs ?? 0} ms</div>
+          </div>
+          <div>
+            <div className="text-tertiary">DSP Modules</div>
+            <div className="font-mono text-primary">
+              {s.equalizerEnabled ? `EQ:${s.equalizerPreset}` : 'EQ:Off'} · {s.loudnessNormalization ? 'LUFS' : 'Raw'} · {s.spatialAudio ? 'Spatial' : 'Stereo'}
+            </div>
+          </div>
+        </div>
 
         <h2 className={sectionHeader}>Test tracks</h2>
         <ul className="grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))] gap-x-5 gap-y-0.5">

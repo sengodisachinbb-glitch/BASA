@@ -6,6 +6,7 @@ import { PageHeader } from '@/components/PageHeader';
 import { PrefetchLink } from '@/components/PrefetchLink';
 import { useDiscord } from '@/extension/useDiscord';
 import { useExtension } from '@/extension/useExtension';
+import { BasaExtraSettingsSections } from './SettingsExtraSections';
 import { useYtAuth } from '@/extension/useYtAuth';
 import { useParty } from '@/party/useParty';
 import { useHistorySettings } from '@/playback/historyReporting';
@@ -94,8 +95,8 @@ export default function SettingsPage() {
           <LinkRow
             to="/extension"
             icon={<Glyph Icon={MdOutlineExtension} color="#636366" />}
-            title="BitChord Extension"
-            value={present ? `v${extension.extension.info.version}` : 'Not installed'}
+            title="Companion Extension (Optional)"
+            value={present ? `v${extension.extension.info.version}` : 'Standalone Mode Active'}
           />
         </section>
         <section className={`${settingsUi.group} mt-3 empty:hidden`}>
@@ -103,7 +104,7 @@ export default function SettingsPage() {
             label="Share Listening Activity to YouTube"
             detail={
               present && !extension.extension.info.capabilities.includes('yt.stats')
-                ? 'Update the BitChord extension to share: this version can’t send plays to YouTube.'
+                ? 'Update the BASA companion extension to share: this version can’t send plays to YouTube.'
                 : 'Songs you play here go to your YouTube Music history and shape its recommendations.'
             }
             checked={shareHistory}
@@ -116,8 +117,8 @@ export default function SettingsPage() {
         <section className={settingsUi.group}>
           <div className={settingsUi.integration}>
             <Glyph Icon={SiApplemusic} color="#fa2d48" />
-            <span className={settingsUi.integrationName}>Extension Access</span>
-            {present ? <AppleMusicIntegration /> : <span className={settingsUi.value}>Needs the extension</span>}
+            <span className={settingsUi.integrationName}>Metadata & Artwork Access</span>
+            {present ? <AppleMusicIntegration /> : <span className={settingsUi.value}>Built-in server proxy</span>}
           </div>
           <AppleMusicToggles />
         </section>
@@ -164,9 +165,10 @@ export default function SettingsPage() {
           </button>
           <div className={settingsUi.integrationPlain}>
             <span className={settingsUi.integrationName}>Lyric Sources Access</span>
-            {present ? <LyricSourcesAccess /> : <span className={settingsUi.value}>Needs the extension</span>}
+            {present ? <LyricSourcesAccess /> : <span className={settingsUi.value}>Built-in server proxy</span>}
           </div>
         </section>
+        <BasaExtraSettingsSections />
       </div>
       {lyrics && (
         <Suspense fallback={null}>
