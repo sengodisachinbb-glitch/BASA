@@ -25,8 +25,5 @@
     "ws": "^8.18.0",
     "yt-search": "^2.13.1",
     "youtubei.js": "^18.1.0"
-  },
-  "devDependencies": {
-    "@resvg/resvg-js": "^2.6.2"
   }
 }

@@ -76,8 +76,8 @@ Copy `.env.example` to `.env` to enable optional external OAuth or scrobbling ke
 ```env
 PORT=3000
 NODE_ENV=development
-BASA_JWT_SECRET=change-me-local-secret
-BASA_TOKEN_SECRET=change-me-local-aes-secret
+JWT_SECRET=change-me-local-secret
+TOKEN_ENCRYPTION_SECRET=change-me-local-aes-secret
 
 # Optional: Google / YouTube OAuth 2.0
 GOOGLE_CLIENT_ID=

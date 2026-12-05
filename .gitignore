@@ -1,67 +1,33 @@
-# Gradle
-.gradle/
-.vscode/
-/build/
-/app/build/
-build/
-gradle-app.setting
-!gradle-wrapper.jar
-!gradle-wrapper.properties
+# Dependencies
+node_modules/
 
-# Local configuration file (SDK path, etc.)
-local.properties
-
-# Kotlin
-.kotlin/
-
-# Android Studio / IntelliJ
-.idea/
-*.iml
-*.ipr
-*.iws
-.navigation/
-captures/
-.externalNativeBuild/
-.cxx/
-*.hprof
-
-# Log/OS files
-*.log
-.DS_Store
-Thumbs.db
-
-# Release signing — never commit the key or its passwords
+# Environment & Local Secrets (NEVER commit credentials or keys)
+.env
+.env.local
+.env.*.local
 keystore.properties
+local.properties
 *.jks
 *.keystore
 
-# Project scratch / debug artifacts
-.shots/
-.tmp_verify/
-.debug/
-
-# AI agent configuration
-AGENTS.md
-/output/
-
-# Built packages — release APKs/bundles are handed out, never committed
-*.apk
-*.aab
-_basa_custom_assets/
-
-# Full-stack Web App
-node_modules/
-.env
-.env.local
-dist/
+# Databases, Backups & User Uploads
+database/*.db*
 server/data/*.db*
 server/data/.jwt_secret
 server/data/.token_secret
+uploads/
 server/uploads/
+*.bak
+
+# Build Outputs & Tooling Caches
+dist/
 dist-zip/
 *.tsbuildinfo
-
-
-database/*.db*
-uploads/
-*.bak
+*.log
+.shots/
+.tmp_verify/
+.debug/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
