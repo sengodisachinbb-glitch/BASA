@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { PageHeader } from '@/components/PageHeader';
-import { useNerdStats } from '@/playback/audio/nerdStats';
+import { qualityTierLabel, useNerdStats } from '@/playback/audio/nerdStats';
 import { useTrackLog } from '@/playback/trackLog';
 import { useAppSettings } from '@/state/appSettings';
 import { usePlayer } from '@/state/player';
@@ -100,12 +100,16 @@ export default function DebugPage() {
             <div className="font-mono text-primary">{nerd.client} ({nerd.transportMode})</div>
           </div>
           <div>
-            <div className="text-tertiary">Codec / Bitrate</div>
-            <div className="font-mono text-primary">{nerd.codec} {nerd.bitrateKbps ? `· ${nerd.bitrateKbps}kbps` : ''}</div>
+            <div className="text-tertiary">Codec / Quality Tier</div>
+            <div className="font-mono text-primary">
+              {qualityTierLabel(nerd)} · {nerd.codec} {nerd.bitrateKbps ? `· ${nerd.bitrateKbps}kbps` : ''}
+            </div>
           </div>
           <div>
             <div className="text-tertiary">Audio Engine</div>
-            <div className="font-mono text-primary">{nerd.sampleRateHz ?? 48000} Hz · {nerd.latencyMs ?? 0} ms</div>
+            <div className="font-mono text-primary">
+              {nerd.sampleRateHz ?? 48000} Hz{nerd.bitDepth ? ` / ${nerd.bitDepth}-bit` : ''} · {nerd.latencyMs ?? 0} ms
+            </div>
           </div>
           <div>
             <div className="text-tertiary">DSP Modules</div>

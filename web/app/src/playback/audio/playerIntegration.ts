@@ -255,18 +255,6 @@ export function installPlayerLifecycleHooks(
         activeSession.lastTickMs = null;
       }
     }
-
-    if (
-      useSleepTimer.getState().mode === 'afterTrack' &&
-      prevVid &&
-      vid !== prevVid &&
-      state.status === 'playing'
-    ) {
-      useSleepTimer.getState().cancel();
-      window.setTimeout(() => {
-        if (store.getState().status === 'playing') store.getState().togglePlay();
-      }, 60);
-    }
   });
 
   window.setInterval(() => {
@@ -291,53 +279,12 @@ export function installPlayerLifecycleHooks(
       }
     }
 
-    const decks = getDecks();
-    if (!decks || decks.length < 2) return;
-    const frontIdx = (getActiveIndex() === 1 ? 1 : 0) as 0 | 1;
-    const backIdx = (frontIdx === 1 ? 0 : 1) as 0 | 1;
-    const back = decks[backIdx]!;
-
-    const settings = useAppSettings.getState();
-    const currentTrack = state.queue[state.index]?.track ?? null;
-    const nextTrack = state.queue[state.index + 1]?.track ?? null;
-    const desiredKey = `${state.nowPlaying?.videoId ?? ''}->${nextTrack?.videoId ?? 'end'}`;
-    if (desiredKey !== currentPlanKey && currentTrack) {
-      currentPlan = planTransition({
-        outgoing: currentTrack,
-        incoming: nextTrack,
-        smartFadeEnabled: settings.smartFadeEnabled,
-        automixMode: settings.automixPerformanceMode,
-        crossfadeSec: state.crossfadeSec,
-        outgoingDurationSec: state.nowPlaying?.durationSec || currentTrack.durationSec || 0,
-      });
-      currentPlanKey = desiredKey;
-      useNerdStats.getState().updateStats({ automixStatus: currentPlan.reason });
-    }
-
-    if (currentPlan && !back.audio.paused && back.gain > 0.01 && back.gain < 0.99) {
-      const curves = evaluateTransitionCurve(currentPlan, back.gain, 1);
-      dspEngine.setDeckState(frontIdx, {
-        gain: 1,
-        lowpassHz: curves.out.lowpassHz,
-        highpassHz: curves.out.highpassHz,
-        echoWet: curves.out.echoWet,
-      });
-      dspEngine.setDeckState(backIdx, {
-        gain: 1,
-        lowpassHz: curves.in.lowpassHz,
-        highpassHz: curves.in.highpassHz,
-        echoWet: curves.in.echoWet,
-      });
-    } else {
-      dspEngine.setDeckState(frontIdx, { gain: 1, lowpassHz: 22000, highpassHz: 20, echoWet: 0 });
-      dspEngine.setDeckState(backIdx, { gain: 1, lowpassHz: 22000, highpassHz: 20, echoWet: 0 });
-    }
-
     const ctx = dspEngine.getContext();
     if (ctx && state.status === 'playing') {
       const lat = Math.round(((ctx.baseLatency ?? 0.01) + (ctx.outputLatency ?? 0.01)) * 1000);
       if (Number.isFinite(lat)) {
-        useNerdStats.getState().updateStats({ latencyMs: lat, sampleRateHz: ctx.sampleRate });
+        const curRate = useNerdStats.getState().sampleRateHz;
+        useNerdStats.getState().updateStats({ latencyMs: lat, ...(curRate ? {} : { sampleRateHz: ctx.sampleRate }) });
       }
     }
   }, 250);

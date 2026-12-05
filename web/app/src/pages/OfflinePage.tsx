@@ -17,6 +17,9 @@ export default function OfflinePage() {
 
   useEffect(() => {
     void load();
+    const onChanged = () => void load();
+    window.addEventListener('basa:offline-changed', onChanged);
+    return () => window.removeEventListener('basa:offline-changed', onChanged);
   }, [load]);
 
   const totalMb = useMemo(() => {
@@ -54,7 +57,7 @@ export default function OfflinePage() {
         <section className={settingsUi.group}>
           {entries.length === 0 ? (
             <p className="p-4 type-callout text-secondary">
-              No tracks saved offline yet. Open any track’s options menu (•••) and click "Save for Offline" to cache it cleanly for offline playback.
+              No tracks saved offline yet. Open any track’s options menu (•••) and click "Save Offline (Cache)" to cache it cleanly for offline playback.
             </p>
           ) : (
             entries.map((item, idx) => (

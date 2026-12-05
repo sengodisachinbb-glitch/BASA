@@ -8,6 +8,8 @@ import {
   toneCurve,
 } from './equalizerPresets';
 import { evaluateTransitionCurve, planTransition } from './automix';
+import { isTrulyLossless, qualityTierLabel } from './nerdStats';
+import { DEFAULT_APP_SETTINGS } from '@/state/appSettings';
 
 const track = (id: string, title = id, albumId: string | null = null, index: number | null = null): Track => ({
   videoId: id,
@@ -87,5 +89,19 @@ describe('Automix TransitionPlanner', () => {
     expect(plan.style).toBe('DJ_BLEND');
     const mid = evaluateTransitionCurve(plan, 0.5, 1.0);
     expect(mid.out.gain ** 2 + mid.in.gain ** 2).toBeCloseTo(1.0, 4);
+  });
+});
+
+describe('NerdStats & Source Defaults Parity', () => {
+  it('never labels lossy AAC, Opus, or WebM streams as lossless', () => {
+    expect(isTrulyLossless({ lossless: false, codec: 'mp4a.40.2', container: 'mp4' })).toBe(false);
+    expect(qualityTierLabel({ lossless: false, codec: 'mp4a.40.2', container: 'mp4', bitrateKbps: 320, bitDepth: null, sampleRateHz: 44100 })).toBe('High Quality');
+    expect(qualityTierLabel({ lossless: false, codec: 'opus', container: 'audio/webm', bitrateKbps: 144, bitDepth: null, sampleRateHz: 48000 })).toBe('Standard');
+    expect(qualityTierLabel({ lossless: true, codec: 'FLAC', container: 'FLAC', bitrateKbps: 920, bitDepth: 16, sampleRateHz: 44100 })).toBe('Lossless');
+    expect(qualityTierLabel({ lossless: true, codec: 'FLAC', container: 'FLAC', bitrateKbps: 2800, bitDepth: 24, sampleRateHz: 96000 })).toBe('Hi-Res Lossless');
+  });
+
+  it('keeps JioSaavn opt-in disabled by default matching SourceRegistry.kt', () => {
+    expect(DEFAULT_APP_SETTINGS.jiosaavnOptIn).toBe(false);
   });
 });

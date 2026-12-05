@@ -58,6 +58,8 @@ export default function SourcesPage() {
   const [davBrowseSource, setDavBrowseSource] = useState<string | null>(null);
   const [davFiles, setDavFiles] = useState<SourceTrackResult[]>([]);
 
+  const [confirmingJioSaavn, setConfirmingJioSaavn] = useState(false);
+
   const loadSources = useCallback(async () => {
     const res = await apiFetch<{ sources: SourceItem[] }>('/api/sources');
     setSources(res.sources);
@@ -178,16 +180,47 @@ export default function SourcesPage() {
             <div>
               <div className="type-body-emphasized text-primary">JioSaavn Built-In Source</div>
               <div className="type-callout text-secondary">
-                Direct 320kbps AAC regional & Hindi streaming (requires opt-in, served through BASA Server)
+                Optional AAC up to 320 kbps source (disabled by default; requires opt-in confirmation)
               </div>
             </div>
             <input
               type="checkbox"
               className="h-5 w-5 accent-[#fa2d48]"
               checked={jiosaavnOptIn}
-              onChange={(e) => setSetting('jiosaavnOptIn', e.currentTarget.checked)}
+              onChange={(e) => {
+                if (e.currentTarget.checked) {
+                  setConfirmingJioSaavn(true);
+                } else {
+                  setConfirmingJioSaavn(false);
+                  setSetting('jiosaavnOptIn', false);
+                }
+              }}
             />
           </div>
+          {confirmingJioSaavn && !jiosaavnOptIn && (
+            <div className="border-t border-separator bg-quinary px-4 py-3">
+              <p className="type-callout text-primary">
+                Enable JioSaavn? Catalogue matching compares title, artist, and duration and can occasionally pick an alternate edit. Streams are lossy AAC (up to 320 kbps when flagged `320kbps=true`, never lossless).
+              </p>
+              <div className="mt-2.5 flex gap-2">
+                <button
+                  onClick={() => {
+                    setSetting('jiosaavnOptIn', true);
+                    setConfirmingJioSaavn(false);
+                  }}
+                  className="rounded-pill bg-key-bg px-3.5 py-1 type-callout-emphasized text-white"
+                >
+                  Confirm & Enable
+                </button>
+                <button
+                  onClick={() => setConfirmingJioSaavn(false)}
+                  className="rounded-pill bg-surface px-3.5 py-1 type-callout text-secondary"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
         </section>
 
         <h2 className={settingsUi.sectionHeader}>Add External Source (Addon, Module Index, WebDAV)</h2>

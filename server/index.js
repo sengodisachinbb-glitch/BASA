@@ -11,7 +11,6 @@ import { createAuthRouter } from './routes/auth.js';
 import { createCanvasRouter } from './routes/canvas.js';
 import { createIntegrationsRouter } from './routes/integrations.js';
 import { createLibraryRouter } from './routes/library.js';
-import { createLocalRouter } from './routes/local.js';
 import { createLyricsRouter } from './routes/lyrics.js';
 import { createPreferencesRouter } from './routes/preferences.js';
 import { createReplayRouter } from './routes/replay.js';
@@ -77,7 +76,6 @@ export async function createBasaServer({ dev = IS_DEV, attachHmr = dev } = {}) {
   app.use('/api/preferences', createPreferencesRouter());
   app.use('/api/library', createLibraryRouter());
   app.use('/api/replay', createReplayRouter());
-  app.use('/api/local', createLocalRouter());
   app.use('/api/ytmusic', createYtMusicRouter());
   app.use('/api/lyrics', createLyricsRouter());
   app.use('/api/sources', createSourcesRouter());

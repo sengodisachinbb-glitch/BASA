@@ -23,8 +23,11 @@ import {
 import { trackLog } from '@/playback/trackLog';
 import type { LoadedTrack } from '@/playback/youtube/engine';
 import { dspEngine } from '@/playback/audio/dspChain';
-import { installPlayerLifecycleHooks } from '@/playback/audio/playerIntegration';
+import { evaluateTransitionCurve, planTransition, type TransitionPlan } from '@/playback/audio/automix';
+import { useNerdStats } from '@/playback/audio/nerdStats';
+import { installPlayerLifecycleHooks, useSleepTimer } from '@/playback/audio/playerIntegration';
 import type { UnifiedAudioEngine } from '@/playback/audio/unifiedEngine';
+import { useAppSettings } from '@/state/appSettings';
 
 export interface NowPlaying {
   videoId: string;
@@ -414,8 +417,9 @@ export const usePlayer = create<PlayerState>()((set, get) => ({
     saveSettings(get());
   },
 
-  setCrossfade(crossfadeSec) {
-    set({ crossfadeSec });
+  setCrossfade(seconds) {
+    const clamped = Math.max(0, Math.min(12, Math.round(seconds)));
+    set({ crossfadeSec: clamped });
     saveSettings(get());
   },
 }));
@@ -607,12 +611,23 @@ function refillAutoplay(force = false): Promise<void> {
 const FADE_STEP_MS = 40;
 
 let fade: { token: number; frame: number; pending: boolean } | null = null;
+let prearm: { token: number; videoId: string; ready: boolean; plan: NextPlan & { kind: 'index' } } | null = null;
+
+function resetDspDecks() {
+  dspEngine.setDeckState(0, { gain: 1, lowpassHz: 22000, highpassHz: 20, echoWet: 0 });
+  dspEngine.setDeckState(1, { gain: 1, lowpassHz: 22000, highpassHz: 20, echoWet: 0 });
+}
 
 function cancelCrossfade() {
+  if (prearm) {
+    prearm = null;
+    if (decks) void decks[1 - active]!.engine.stop().catch(() => {});
+  }
   if (!fade) return;
   clearTimeout(fade.frame);
   const wasPending = fade.pending;
   fade = null;
+  resetDspDecks();
   if (!decks) return;
   // Whichever deck isn't in front stops; the one in front plays on at full volume.
   void decks[1 - active]!.engine.stop().catch(() => {});
@@ -621,15 +636,114 @@ function cancelCrossfade() {
   if (wasPending) loadToken++;
 }
 
-/** Called as the track in front plays: within the crossfade length of its end, start the next one underneath. */
-function maybeCrossfade() {
+function computeNextTransitionPlan(front: Deck, plan: NextPlan & { kind: 'index' }): TransitionPlan {
   const state = usePlayer.getState();
-  if (!decks || fade || !state.crossfadeSec || state.status !== 'playing') return;
-  const front = decks[active]!;
-  const remaining = front.audio.duration - front.audio.currentTime;
-  if (!Number.isFinite(remaining) || remaining > state.crossfadeSec || remaining < 1) return;
+  const settings = useAppSettings.getState();
+  const currentEntry = state.queue[state.index]?.track ?? null;
+  const nextEntry = plan.queue[plan.index]?.track ?? null;
+  const outDur = Number.isFinite(front.audio.duration) && front.audio.duration > 0
+    ? front.audio.duration
+    : (state.nowPlaying?.durationSec || currentEntry?.durationSec || 0);
+  return planTransition({
+    outgoing: currentEntry,
+    incoming: nextEntry,
+    smartFadeEnabled: settings.smartFadeEnabled,
+    automixMode: settings.automixPerformanceMode,
+    crossfadeSec: state.crossfadeSec,
+    outgoingDurationSec: outDur,
+  });
+}
+
+function maybePrearmNext(front: Deck) {
+  if (!decks || fade || prearm) return;
   const plan = planNext(true);
   if (!plan || plan.kind !== 'index') return;
+  const entry = plan.queue[plan.index]!;
+  const back = decks[1 - active]!;
+  const token = ++loadToken;
+  const record = { token, videoId: entry.track.videoId, ready: false, plan };
+  prearm = record;
+  back.gain = 1;
+  back.engine
+    .load(entry.track.videoId, { startSec: 0, autoplay: false })
+    .then(() => {
+      if (prearm === record && loadToken === token) {
+        record.ready = true;
+        trackLog.i('pre-armed next track for gapless transition', entry.track.videoId);
+      }
+    })
+    .catch(() => {
+      if (prearm === record) prearm = null;
+    });
+}
+
+async function consumePrearmed(): Promise<boolean> {
+  if (!decks || !prearm || !prearm.ready) return false;
+  const armed = prearm;
+  prearm = null;
+  const from = decks[active]!;
+  const to = decks[1 - active]!;
+  const entry = armed.plan.queue[armed.plan.index];
+  if (!entry || entry.track.videoId !== armed.videoId) {
+    void to.engine.stop().catch(() => {});
+    return false;
+  }
+  active = 1 - active;
+  to.gain = 1;
+  const speed = Math.max(0.5, Math.min(2.0, useAppSettings.getState().playbackSpeed || 1));
+  to.audio.defaultPlaybackRate = speed;
+  to.audio.playbackRate = speed;
+  applyVolumes();
+  await to.audio.play().catch(() => {});
+  void from.engine.stop().catch(() => {});
+  usePlayer.setState((s) => ({ queue: armed.plan.queue, index: armed.plan.index, deck: s.deck + 1, status: 'playing' }));
+  applyTrack({
+    videoId: entry.track.videoId,
+    title: entry.track.title,
+    author: artistNames(entry.track),
+    durationSec: Number.isFinite(to.audio.duration) && to.audio.duration > 0 ? to.audio.duration : (entry.track.durationSec ?? 0),
+    thumbnails: entry.track.thumbnail ? [{ url: entry.track.thumbnail, width: 512, height: 512 }] : [],
+    client: 'VISIONOS',
+    format: usePlayer.getState().nowPlaying?.streamInfo ?? 'Gapless',
+    loudnessDb: null,
+  }, entry.track);
+  afterTrackStarted();
+  return true;
+}
+
+/** Called as the track in front plays: handles gapless pre-arming and crossfade/automix blends. */
+function maybeCrossfade() {
+  const state = usePlayer.getState();
+  if (!decks || fade || state.status !== 'playing') return;
+  if (useSleepTimer.getState().mode === 'afterTrack') return;
+  const front = decks[active]!;
+  const remaining = front.audio.duration - front.audio.currentTime;
+  if (!Number.isFinite(remaining) || remaining <= 0) return;
+
+  const plan = planNext(true);
+  if (!plan || plan.kind !== 'index') return;
+  const tPlan = computeNextTransitionPlan(front, plan);
+  useNerdStats.getState().updateStats({ automixStatus: tPlan.reason });
+
+  const targetFadeSec = tPlan.style === 'GAPLESS' ? 0 : tPlan.fadeSeconds;
+
+  // Gapless / 0s crossfade: pre-arm standby deck cleanly ~10s before track end
+  if (targetFadeSec < 0.8) {
+    if (remaining <= 10 && remaining > 0.25 && !prearm) {
+      maybePrearmNext(front);
+    }
+    if (prearm?.ready && remaining <= 0.12) {
+      void consumePrearmed().then(() => intent());
+    }
+    return;
+  }
+
+  if (remaining > targetFadeSec || remaining < 0.75) return;
+
+  if (prearm) {
+    prearm = null;
+    void decks[1 - active]!.engine.stop().catch(() => {});
+  }
 
   const back = decks[1 - active]!;
   const entry = plan.queue[plan.index]!;
@@ -637,7 +751,7 @@ function maybeCrossfade() {
   fade = { token, frame: 0, pending: true };
   back.gain = 0;
   applyVolumes();
-  trackLog.i(`crossfading into the next track over ${Math.round(remaining)}s`, entry.track.videoId);
+  trackLog.i(`${tPlan.style} transition over ${Math.round(remaining)}s (${tPlan.reason})`, entry.track.videoId);
 
   back.engine
     .load(entry.track.videoId, { autoplay: true })
@@ -646,14 +760,17 @@ function maybeCrossfade() {
       fade.pending = false;
       const from = front;
       const to = back;
+      const fromIdx = active as 0 | 1;
+      const toIdx = (1 - active) as 0 | 1;
       // The new track is the one playing now, as far as everything else knows.
-      active = 1 - active;
+      active = toIdx;
       usePlayer.setState((s) => ({ queue: plan.queue, index: plan.index, deck: s.deck + 1, status: 'playing' }));
       applyTrack(track, entry.track);
       afterTrackStarted();
 
-      const length = Math.max(0.5, Math.min(from.audio.duration - from.audio.currentTime, usePlayer.getState().crossfadeSec)) * 1000;
+      const length = Math.max(0.5, Math.min(from.audio.duration - from.audio.currentTime, targetFadeSec)) * 1000;
       const started = performance.now();
+      const baseSpeed = Math.max(0.5, Math.min(2.0, useAppSettings.getState().playbackSpeed || 1));
       const step = () => {
         if (!fade || fade.token !== token) return;
         const t = Math.min(1, (performance.now() - started) / length);
@@ -661,11 +778,32 @@ function maybeCrossfade() {
         from.gain = Math.cos((t * Math.PI) / 2);
         to.gain = Math.sin((t * Math.PI) / 2);
         applyVolumes();
+
+        const curves = evaluateTransitionCurve(tPlan, t, 1);
+        dspEngine.setDeckState(fromIdx, {
+          gain: 1,
+          lowpassHz: curves.out.lowpassHz,
+          highpassHz: curves.out.highpassHz,
+          echoWet: curves.out.echoWet,
+        });
+        dspEngine.setDeckState(toIdx, {
+          gain: 1,
+          lowpassHz: curves.in.lowpassHz,
+          highpassHz: curves.in.highpassHz,
+          echoWet: curves.in.echoWet,
+        });
+        if (tPlan.style === 'DJ_BLEND' && tPlan.playbackRateRatio !== 1) {
+          const blendRate = baseSpeed * (tPlan.playbackRateRatio + (1 - tPlan.playbackRateRatio) * t);
+          to.audio.playbackRate = Math.max(0.5, Math.min(2.0, blendRate));
+        }
+
         if (t < 1 && !from.audio.ended) fade.frame = window.setTimeout(step, FADE_STEP_MS);
         else {
           fade = null;
           to.gain = 1;
           from.gain = 1;
+          to.audio.playbackRate = baseSpeed;
+          resetDspDecks();
           void from.engine.stop().catch(() => {});
           applyVolumes();
         }
@@ -677,6 +815,7 @@ function maybeCrossfade() {
       trackLog.w(`crossfade load failed: ${String(error)}; the next track starts when this one ends`, entry.track.videoId);
       fade = null;
       back.gain = 1;
+      resetDspDecks();
       void back.engine.stop().catch(() => {});
       applyVolumes();
       // If the track in front already ended while this loaded, move on now.
@@ -723,11 +862,20 @@ function bindElement(deck: Deck, n: number) {
   element.addEventListener('waiting', () => set('buffering'));
   element.addEventListener('ended', () => {
     if (!inFront()) return;
-    // The track ran out before the crossfade's next one could start: give up
-    // on the fade and play the next track here. Waiting on it was silence for
-    // as long as that load took, which on a slow or failing load (each client
-    // gets 15 s for first audio) came to half a minute.
+    if (useSleepTimer.getState().mode === 'afterTrack') {
+      cancelCrossfade();
+      useSleepTimer.getState().cancel();
+      usePlayer.setState({ status: 'paused' });
+      return;
+    }
     if (fade?.pending) cancelCrossfade();
+    if (prearm?.ready) {
+      void consumePrearmed().then((ok) => {
+        if (ok) intent();
+        else void advance(true).then(intent);
+      });
+      return;
+    }
     // The queue moving on by itself is the user's intent, as far as a party is concerned.
     void advance(true).then(intent);
   });

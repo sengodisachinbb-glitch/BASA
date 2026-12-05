@@ -377,11 +377,17 @@ export function createYtMusicRouter() {
       };
       if (req.headers.range) reqHeaders.Range = req.headers.range;
 
-      let upstream = await fetch(resolved.url, { headers: reqHeaders, signal: AbortSignal.timeout(25_000) });
+      const ctrl = new AbortController();
+      req.on('close', () => ctrl.abort());
+      let headerTimer = setTimeout(() => ctrl.abort(), 20_000);
+      let upstream = await fetch(resolved.url, { headers: reqHeaders, signal: ctrl.signal });
+      clearTimeout(headerTimer);
       if (upstream.status === 403 || upstream.status === 410) {
         resolvedStreamCache.delete(cacheKey);
         resolved = await resolveYoutubeMedia(videoId, quality, mode);
-        upstream = await fetch(resolved.url, { headers: reqHeaders, signal: AbortSignal.timeout(25_000) });
+        headerTimer = setTimeout(() => ctrl.abort(), 20_000);
+        upstream = await fetch(resolved.url, { headers: reqHeaders, signal: ctrl.signal });
+        clearTimeout(headerTimer);
       }
       if (!upstream.ok && upstream.status !== 206) {
         return res.status(upstream.status).json({ error: 'stream_upstream_error', status: upstream.status });

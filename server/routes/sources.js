@@ -4,16 +4,22 @@ import { v4 as uuidv4 } from 'uuid';
 import { all, one, run } from '../db/database.js';
 import { assertSafeExternalUrl, decryptSecret, desEcbDecryptBase64, encryptSecret } from '../utils/crypto.js';
 
-function decryptSaavnUrl(encryptedBase64, highQuality = true) {
+const MIN_USABLE_SAAVN_KBPS = 96;
+
+function resolveSaavnStream(encryptedBase64, supports320 = false, highQuality = true) {
   if (!encryptedBase64) return null;
   try {
     let url = (desEcbDecryptBase64(encryptedBase64, '38346591') || '').trim();
     if (!url) return null;
-    if (highQuality) {
-      url = url.replace(/_96\.(mp4|m4a)/i, '_320.$1').replace(/_160\.(mp4|m4a)/i, '_320.$1');
-    }
     if (url.startsWith('http://')) url = `https://${url.slice(7)}`;
-    return url;
+    const match = url.match(/_(48|96|160|320)\.(mp4|m4a|aac|mp3)(?=[?#]|$)/i);
+    if (!match) return { url, kbps: null };
+    const offeredKbps = Number(match[1]);
+    if (supports320 && highQuality && offeredKbps < 320) {
+      const upgraded = url.slice(0, match.index) + `_320.${match[2]}` + url.slice(match.index + match[0].length);
+      return { url: upgraded, kbps: 320 };
+    }
+    return { url, kbps: offeredKbps };
   } catch {
     return null;
   }
@@ -313,7 +319,7 @@ export function createSourcesRouter() {
           item?.more_info?.artistMap?.primary_artists?.map((a) => a.name).join(', ') ||
           item?.subtitle ||
           '';
-        const is320 = String(item?.['320kbps'] ?? item?.more_info?.['320kbps'] ?? 'true') === 'true';
+        const is320 = String(item?.['320kbps'] ?? item?.more_info?.['320kbps'] ?? '').toLowerCase() === 'true';
         const albumName = item?.album || item?.more_info?.album || null;
         results.push({
           sourceId: 'jiosaavn',
@@ -330,7 +336,7 @@ export function createSourcesRouter() {
           durationSec: Number(item?.duration ?? item?.more_info?.duration) || null,
           thumbnail: typeof item.image === 'string' ? item.image.replace('150x150', '500x500') : null,
           format: 'AAC / MP4',
-          audioQuality: is320 ? 'HIGH (320kbps)' : 'HIGH (160kbps)',
+          audioQuality: is320 ? 'High Quality (320kbps AAC)' : 'Standard (160kbps AAC)',
           streamUrl: `/api/sources/jiosaavn/stream/${encodeURIComponent(String(item.id))}?hq=${is320 ? '1' : '0'}`,
         });
       }
@@ -350,10 +356,24 @@ export function createSourcesRouter() {
       });
       const song = data?.[req.params.songId] || data?.songs?.[0];
       const enc = song?.encrypted_media_url || song?.more_info?.encrypted_media_url;
-      const decrypted = decryptSaavnUrl(enc, req.query.hq !== '0');
-      if (!decrypted) return res.status(404).json({ error: 'saavn_stream_not_found' });
+      const supports320 = String(song?.['320kbps'] ?? song?.more_info?.['320kbps'] ?? '').toLowerCase() === 'true';
+      const stream = resolveSaavnStream(enc, supports320, req.query.hq !== '0');
+      if (!stream?.url) return res.status(404).json({ error: 'saavn_stream_not_found' });
+      // Original JioSaavnSource.kt refuses <= 96kbps unless explicitly capped to low data saver
+      if (stream.kbps !== null && stream.kbps <= MIN_USABLE_SAAVN_KBPS && req.query.hq !== '0') {
+        return res.status(404).json({ error: 'saavn_quality_below_threshold', kbps: stream.kbps });
+      }
+      if (req.query.meta === '1') {
+        return res.json({
+          bitrate: stream.kbps ?? 160,
+          codec: 'mp4a.40.2',
+          container: 'mp4',
+          sampleRate: 44100,
+          lossless: false,
+        });
+      }
 
-      const mediaUrl = assertSafeExternalUrl(decrypted);
+      const mediaUrl = assertSafeExternalUrl(stream.url);
       const headers = {};
       if (req.headers.range) headers.Range = req.headers.range;
       const mediaResp = await fetch(mediaUrl, { headers, signal: AbortSignal.timeout(20_000) });
@@ -365,7 +385,7 @@ export function createSourcesRouter() {
       res.setHeader('Access-Control-Expose-Headers', 'X-Basa-Client, X-Basa-Codec, X-Basa-Bitrate');
       res.setHeader('X-Basa-Client', 'JIOSAAVN');
       res.setHeader('X-Basa-Codec', 'mp4a.40.2');
-      res.setHeader('X-Basa-Bitrate', decrypted.includes('_320') ? '320' : '160');
+      res.setHeader('X-Basa-Bitrate', String(stream.kbps ?? 160));
 
       if (!mediaResp.body) return res.end();
       const s = Readable.fromWeb(mediaResp.body);

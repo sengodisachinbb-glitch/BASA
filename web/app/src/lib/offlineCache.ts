@@ -38,9 +38,6 @@ export function activeAudioQuality(): AudioQualityTier {
 export function resolveStreamPathForTrack(track: Pick<Track, 'videoId'> & { streamUrl?: string }, quality?: AudioQualityTier): string {
   const q = quality ?? activeAudioQuality();
   if (track.streamUrl) return track.streamUrl;
-  if (track.videoId.startsWith('local:')) {
-    return `/api/local/stream/${encodeURIComponent(track.videoId.slice(6))}`;
-  }
   if (track.videoId.startsWith('src:')) {
     const [srcPart, trackId] = track.videoId.slice(4).split('::');
     if (srcPart && trackId) {
@@ -83,17 +80,62 @@ export async function getCachedMediaUrl(videoId: string): Promise<{ url: string;
   }
 }
 
+const OFFLINE_CHUNK_BYTES = 1024 * 1024; // Bounded Range chunks bypass YouTube single-GET speed throttling (ChunkedDataSource.kt)
+
+async function fetchChunkedOfflineAudio(streamPath: string): Promise<{ blob: Blob; mimeType: string }> {
+  const first = await fetch(streamPath, {
+    credentials: 'include',
+    headers: { Range: `bytes=0-${OFFLINE_CHUNK_BYTES - 1}` },
+  });
+  if (!first.ok && first.status !== 206) {
+    throw new Error(`Failed to cache audio (HTTP ${first.status})`);
+  }
+  const mimeType = first.headers.get('content-type') || 'audio/mp4';
+  const cr = first.headers.get('content-range');
+  const m = cr ? /^bytes \d+-\d+\/(\d+)$/i.exec(cr.trim()) : null;
+
+  if (first.status !== 206 || !m) {
+    const blob = await first.blob();
+    return { blob, mimeType: blob.type || mimeType };
+  }
+
+  const totalBytes = Number(m[1]);
+  const chunks: ArrayBuffer[] = [await first.arrayBuffer()];
+  let offset = chunks[0]!.byteLength;
+
+  while (offset < totalBytes) {
+    const end = Math.min(totalBytes - 1, offset + OFFLINE_CHUNK_BYTES - 1);
+    const part = await fetch(streamPath, {
+      credentials: 'include',
+      headers: { Range: `bytes=${offset}-${end}` },
+    });
+    if (!part.ok && part.status !== 206) {
+      throw new Error(`Failed to cache chunk at ${offset} (HTTP ${part.status})`);
+    }
+    const buf = await part.arrayBuffer();
+    if (buf.byteLength === 0) break;
+    chunks.push(buf);
+    offset += buf.byteLength;
+  }
+
+  return { blob: new Blob(chunks, { type: mimeType }), mimeType };
+}
+
+function emitOfflineChanged() {
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event('basa:offline-changed'));
+}
+
 export async function cacheTrackOffline(track: Track): Promise<OfflineTrackEntry> {
   const settings = useAppSettings.getState();
   const q: AudioQualityTier =
     settings.downloadQuality === 'LOSSLESS' ? 'LOSSLESS' : settings.downloadQuality === 'HIGH' ? 'HIGH' : 'MEDIUM';
   const streamPath = resolveStreamPathForTrack(track, q);
-  const resp = await fetch(streamPath, { credentials: 'include' });
-  if (!resp.ok) throw new Error(`Failed to cache audio (HTTP ${resp.status})`);
-  const clone = resp.clone();
-  const blob = await resp.blob();
+  const { blob, mimeType } = await fetchChunkedOfflineAudio(streamPath);
   const cache = await caches.open(OFFLINE_MEDIA_CACHE);
-  await cache.put(new URL(streamPath, window.location.origin).pathname, clone);
+  await cache.put(
+    new URL(streamPath, window.location.origin).pathname,
+    new Response(blob, { status: 200, headers: { 'Content-Type': mimeType } }),
+  );
 
   const entry: OfflineTrackEntry = {
     videoId: track.videoId,
@@ -101,9 +143,10 @@ export async function cacheTrackOffline(track: Track): Promise<OfflineTrackEntry
     streamPath,
     sizeBytes: blob.size,
     cachedAt: Date.now(),
-    mimeType: blob.type || 'audio/mp4',
+    mimeType,
   };
   await (await db()).put(STORE, entry);
+  emitOfflineChanged();
   return entry;
 }
 
@@ -125,6 +168,7 @@ export async function removeOfflineTrack(videoId: string): Promise<void> {
       await cache.delete(new URL(entry.streamPath, window.location.origin).pathname);
     } catch {}
     await database.delete(STORE, videoId);
+    emitOfflineChanged();
   }
 }
 
@@ -132,4 +176,5 @@ export async function clearOfflineCache(): Promise<void> {
   const database = await db();
   await database.clear(STORE);
   await caches.delete(OFFLINE_MEDIA_CACHE);
+  emitOfflineChanged();
 }

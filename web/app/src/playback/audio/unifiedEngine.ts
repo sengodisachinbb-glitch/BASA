@@ -2,8 +2,10 @@ import type { DetectedExtension } from '@basa/shared/bridge';
 import { getBridge } from '@/extension/bridge';
 import { extensionQueryKey } from '@/extension/useExtension';
 import { queryClient } from '@/lib/queryClient';
+import { getLocalTrackPlayback } from '@/lib/localLibrary';
 import { activeAudioQuality, getCachedMediaUrl, resolveStreamPathForTrack } from '@/lib/offlineCache';
 import { ANNA_NAGAR_FIGURES_VIDEO_ID } from '@/data/music/promoted';
+import { useAppSettings } from '@/state/appSettings';
 import type { LoadedTrack, VideoStream } from '@/playback/youtube/engine';
 import { YouTubeEngine, SupersededError } from '@/playback/youtube/engine';
 import { trackLog } from '../trackLog';
@@ -85,6 +87,7 @@ export class UnifiedAudioEngine {
       await this.ytEngine.stop().catch(() => {});
       this.objectUrlToRevoke = cached.url;
       this.currentVideoId = videoId;
+      const offlineLossless = /flac|alac|wav|pcm|aiff|dsd/i.test(cached.entry.mimeType);
       useNerdStats.getState().updateStats({
         activeSource: videoId.startsWith('local:') ? 'local' : videoId.startsWith('saavn:') ? 'jiosaavn' : 'youtube',
         transportMode: 'direct-local',
@@ -93,6 +96,8 @@ export class UnifiedAudioEngine {
         codec: cached.entry.mimeType,
         bitrateKbps: null,
         sampleRateHz: dspEngine.getContext()?.sampleRate ?? 48000,
+        bitDepth: null,
+        lossless: offlineLossless,
         loudnessDb: null,
       });
       dspEngine.setTrackLoudnessDb(null);
@@ -129,6 +134,8 @@ export class UnifiedAudioEngine {
           codec: loaded.format,
           bitrateKbps: null,
           sampleRateHz: dspEngine.getContext()?.sampleRate ?? 48000,
+          bitDepth: null,
+          lossless: false,
           loudnessDb: loaded.loudnessDb,
         });
         return loaded;
@@ -163,6 +170,7 @@ export class UnifiedAudioEngine {
         bitrateKbps: meta?.bitrate ?? null,
         sampleRateHz: meta?.sampleRate ?? 48000,
         bitDepth: meta?.bitDepth ?? null,
+        lossless: /flac|alac|wav|pcm|aiff|dsd/i.test(`${meta?.codec || ''} ${meta?.format || ''}`),
         loudnessDb: null,
       });
       if (meta?.manifest) {
@@ -183,36 +191,82 @@ export class UnifiedAudioEngine {
         };
       }
     } else if (videoId.startsWith('local:')) {
+      const localId = videoId.slice(6);
+      const localPlay = await getLocalTrackPlayback(localId);
+      if (seq !== this.loadSeq) {
+        if (localPlay) URL.revokeObjectURL(localPlay.url);
+        throw new SupersededError();
+      }
+      if (!localPlay) {
+        throw new Error('Local audio file not found in browser IndexedDB storage');
+      }
+      this.objectUrlToRevoke = localPlay.url;
+      const r = localPlay.record;
       useNerdStats.getState().updateStats({
         activeSource: 'local',
         transportMode: 'direct-local',
-        client: 'LOCAL_LIBRARY',
-        container: 'Local File',
-        codec: 'Browser Native',
-        bitrateKbps: null,
-        sampleRateHz: dspEngine.getContext()?.sampleRate ?? 48000,
+        client: 'DEVICE_INDEXEDDB',
+        container: r.container,
+        codec: r.codec,
+        bitrateKbps: r.bitrateKbps,
+        sampleRateHz: r.sampleRateHz ?? dspEngine.getContext()?.sampleRate ?? 48000,
+        bitDepth: r.bitDepth,
+        channels: r.channels,
+        lossless: r.lossless,
         loudnessDb: null,
       });
+      dspEngine.setTrackLoudnessDb(null);
+      return this.loadDirectMediaUrl(videoId, localPlay.url, {
+        startSec,
+        autoplay,
+        title: r.title,
+        author: r.artist,
+        durationSec: r.durationSec ?? 0,
+        thumbnails: r.artworkUrl ? [{ url: r.artworkUrl, width: 512, height: 512 }] : [],
+        formatLabel: `${r.lossless ? 'LOSSLESS' : 'LOCAL'} ${r.codec} ${r.bitrateKbps ? `${r.bitrateKbps}kbps` : ''}`.trim(),
+      });
     } else if (videoId.startsWith('saavn:')) {
+      const sep = streamPath.includes('?') ? '&' : '?';
+      const metaResp = await fetch(`${streamPath}${sep}meta=1`, { credentials: 'include' }).catch(() => null);
+      if (seq !== this.loadSeq) throw new SupersededError();
+      const sMeta =
+        metaResp && metaResp.ok
+          ? ((await metaResp.json()) as { bitrate?: number; codec?: string; container?: string; sampleRate?: number })
+          : null;
+      const kbps = sMeta?.bitrate ?? 160;
       useNerdStats.getState().updateStats({
         activeSource: 'jiosaavn',
         transportMode: 'backend-stream',
         client: 'JIOSAAVN',
-        container: 'mp4',
-        codec: 'AAC',
-        bitrateKbps: 320,
-        sampleRateHz: 44100,
+        container: sMeta?.container ?? 'mp4',
+        codec: sMeta?.codec ?? 'mp4a.40.2',
+        bitrateKbps: kbps,
+        sampleRateHz: sMeta?.sampleRate ?? 44100,
+        bitDepth: null,
+        lossless: false,
         loudnessDb: null,
+      });
+      dspEngine.setTrackLoudnessDb(null);
+      return this.loadDirectMediaUrl(videoId, streamPath, {
+        startSec,
+        autoplay,
+        title: '',
+        author: '',
+        durationSec: 0,
+        thumbnails: [],
+        formatLabel: `JioSaavn AAC ${kbps}kbps`,
       });
     } else if (videoId.startsWith('webdav:')) {
       useNerdStats.getState().updateStats({
         activeSource: 'webdav',
         transportMode: 'backend-stream',
         client: 'WEBDAV',
-        container: 'Remote DAV',
-        codec: 'Audio',
+        container: 'WebDAV',
+        codec: 'Remote Audio',
         bitrateKbps: null,
         sampleRateHz: dspEngine.getContext()?.sampleRate ?? 48000,
+        bitDepth: null,
+        lossless: /\.?(flac|alac|wav)/i.test(streamPath),
         loudnessDb: null,
       });
     }
@@ -259,6 +313,7 @@ export class UnifiedAudioEngine {
       sampleRateHz: info?.sampleRate ?? 48000,
       bitDepth: null,
       channels: info?.channels ?? 2,
+      lossless: false,
       loudnessDb: loudness,
     });
 
@@ -291,6 +346,9 @@ export class UnifiedAudioEngine {
     },
   ): Promise<LoadedTrack> {
     const audio = this.audio;
+    const targetSpeed = Math.max(0.5, Math.min(2.0, useAppSettings.getState().playbackSpeed || 1));
+    audio.defaultPlaybackRate = targetSpeed;
+    audio.playbackRate = targetSpeed;
     audio.src = url;
     audio.load();
 

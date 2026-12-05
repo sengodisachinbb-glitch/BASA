@@ -1,44 +1,45 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FolderUp, Music, Play, Shuffle, Trash2 } from 'lucide-react';
+import { FolderOpen, FolderUp, Music, Play, Shuffle, Trash2 } from 'lucide-react';
 import { PageHeader } from '@/components/PageHeader';
 import { Artwork } from '@/components/music/Artwork';
 import { formatDuration } from '@/components/music/links';
 import { playList, shuffleList } from '@/components/music/play';
 import type { Track } from '@/data/music/types';
-import { apiFetch } from '@/lib/apiClient';
+import {
+  addLocalFiles,
+  clearLocalTracks,
+  listLocalTracks,
+  removeLocalTrack,
+  type LocalTrackRecord,
+} from '@/lib/localLibrary';
 import { useAppSettings } from '@/state/appSettings';
 import { settingsUi } from './settingsStyles';
 
-interface LocalTrackItem {
-  id: string;
-  videoId: string;
-  title: string;
-  artist: string;
-  album: string | null;
-  durationSec: number | null;
-  mimeType: string;
-  bitrate: number | null;
-  sampleRate: number | null;
-  bitDepth: number | null;
-  artworkUrl: string | null;
-  sizeBytes: number;
-}
-
 type LocalTab = 'songs' | 'artists' | 'albums';
+
+function formatQualityTag(t: LocalTrackRecord): string {
+  if (t.lossless) {
+    const bits = t.bitDepth ? `${t.bitDepth}-bit/` : '';
+    const rate = t.sampleRateHz ? `${(t.sampleRateHz / 1000).toFixed(1).replace(/\.0$/, '')}kHz ` : '';
+    const hiRes = (t.bitDepth ?? 0) > 16 || (t.sampleRateHz ?? 0) > 48000;
+    return `${hiRes ? 'Hi-Res Lossless' : 'Lossless'} · ${bits}${rate}${t.codec}`.trim();
+  }
+  return [t.codec, t.bitrateKbps ? `${t.bitrateKbps} kbps` : null].filter(Boolean).join(' · ');
+}
 
 export default function LocalMusicPage() {
   const filterNonMusic = useAppSettings((s) => s.filterNonMusicAudio);
   const setSetting = useAppSettings((s) => s.setSetting);
 
-  const [tracks, setTracks] = useState<LocalTrackItem[]>([]);
+  const [tracks, setTracks] = useState<LocalTrackRecord[]>([]);
   const [tab, setTab] = useState<LocalTab>('songs');
-  const [uploading, setUploading] = useState(false);
+  const [scanning, setScanning] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const folderRef = useRef<HTMLInputElement>(null);
 
   const loadLocal = useCallback(async () => {
-    const res = await apiFetch<{ tracks: LocalTrackItem[] }>(`/api/local?filterNonMusic=${filterNonMusic ? 'true' : 'false'}`);
-    setTracks(res.tracks);
+    setTracks(await listLocalTracks(filterNonMusic));
   }, [filterNonMusic]);
 
   useEffect(() => {
@@ -55,14 +56,14 @@ export default function LocalMusicPage() {
         durationSec: t.durationSec,
         explicit: false,
         thumbnail: t.artworkUrl,
-        index: null,
+        index: t.trackNumber,
         plays: null,
       })),
     [tracks],
   );
 
   const artistGroups = useMemo(() => {
-    const map = new Map<string, LocalTrackItem[]>();
+    const map = new Map<string, LocalTrackRecord[]>();
     for (const t of tracks) {
       const list = map.get(t.artist) ?? [];
       list.push(t);
@@ -72,7 +73,7 @@ export default function LocalMusicPage() {
   }, [tracks]);
 
   const albumGroups = useMemo(() => {
-    const map = new Map<string, LocalTrackItem[]>();
+    const map = new Map<string, LocalTrackRecord[]>();
     for (const t of tracks) {
       const key = t.album || 'Singles & Loose Files';
       const list = map.get(key) ?? [];
@@ -82,28 +83,31 @@ export default function LocalMusicPage() {
     return [...map.entries()];
   }, [tracks]);
 
-  async function uploadFiles(files: FileList | null) {
-    if (!files || files.length === 0) return;
-    setUploading(true);
-    setStatus(`Uploading ${files.length} file(s) & scanning ID3/FLAC tags…`);
+  async function importFiles(files: FileList | File[] | null) {
+    const list = files ? Array.from(files) : [];
+    if (list.length === 0) return;
+    setScanning(true);
+    setStatus(`Indexing ${list.length} device file(s) locally in IndexedDB…`);
     try {
-      const fd = new FormData();
-      Array.from(files).forEach((f) => fd.append('files', f));
-      const resp = await fetch('/api/local/upload', { method: 'POST', credentials: 'include', body: fd });
-      if (!resp.ok) throw new Error(`Upload failed (${resp.status})`);
-      const json = (await resp.json()) as { tracks?: LocalTrackItem[] };
-      setStatus(`Added ${json.tracks?.length ?? 0} local audio file(s).`);
+      const added = await addLocalFiles(list);
+      setStatus(`Indexed ${added.length} local file(s) on this device (no files uploaded to server).`);
       await loadLocal();
     } catch (err) {
-      setStatus(err instanceof Error ? err.message : 'Upload failed');
+      setStatus(err instanceof Error ? err.message : 'Local scan failed');
     } finally {
-      setUploading(false);
+      setScanning(false);
     }
   }
 
   async function removeTrack(id: string) {
-    await apiFetch(`/api/local/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    await removeLocalTrack(id);
     setTracks((prev) => prev.filter((t) => t.id !== id));
+  }
+
+  async function clearAll() {
+    await clearLocalTracks();
+    setTracks([]);
+    setStatus('Cleared device-local IndexedDB library.');
   }
 
   const context = { source: { title: 'Local Audio Library', type: 'playlist' as const, id: 'local' } };
@@ -117,28 +121,47 @@ export default function LocalMusicPage() {
             onDragOver={(e) => e.preventDefault()}
             onDrop={(e) => {
               e.preventDefault();
-              void uploadFiles(e.dataTransfer.files);
+              void importFiles(e.dataTransfer.files);
             }}
             className="flex flex-col items-center gap-2 rounded-[12px] border border-dashed border-separator p-6 text-center"
           >
             <FolderUp size={26} className="text-key" />
             <div className="type-body-emphasized text-primary">Drop FLAC, ALAC, WAV, M4A, MP3, or OPUS files here</div>
-            <div className="type-callout text-secondary">BASA extracts title, artist, album, embedded cover art, sample rate, and bitrate automatically.</div>
+            <div className="type-callout text-secondary">
+              Stored privately in your browser’s IndexedDB and played directly on your device — BASA never uploads or hosts local audio on any server.
+            </div>
             <input
               ref={inputRef}
               type="file"
               multiple
               accept="audio/*,.flac,.alac,.m4a,.mp3,.wav,.opus,.ogg,.aac"
               className="hidden"
-              onChange={(e) => void uploadFiles(e.currentTarget.files)}
+              onChange={(e) => void importFiles(e.currentTarget.files)}
             />
-            <button
-              disabled={uploading}
-              onClick={() => inputRef.current?.click()}
-              className="mt-1 rounded-pill bg-key-bg px-4 py-1.5 type-callout-emphasized text-white disabled:opacity-40"
-            >
-              {uploading ? 'Scanning Tags…' : 'Choose Audio Files'}
-            </button>
+            <input
+              ref={folderRef}
+              type="file"
+              multiple
+              {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+              className="hidden"
+              onChange={(e) => void importFiles(e.currentTarget.files)}
+            />
+            <div className="mt-1 flex flex-wrap justify-center gap-2">
+              <button
+                disabled={scanning}
+                onClick={() => inputRef.current?.click()}
+                className="rounded-pill bg-key-bg px-4 py-1.5 type-callout-emphasized text-white disabled:opacity-40"
+              >
+                {scanning ? 'Indexing Tags…' : 'Choose Audio Files'}
+              </button>
+              <button
+                disabled={scanning}
+                onClick={() => folderRef.current?.click()}
+                className="flex items-center gap-1.5 rounded-pill bg-quinary px-4 py-1.5 type-callout-emphasized text-primary disabled:opacity-40"
+              >
+                <FolderOpen size={14} /> Choose Folder
+              </button>
+            </div>
             {status && <p className="type-callout text-key">{status}</p>}
           </div>
         </section>
@@ -175,6 +198,9 @@ export default function LocalMusicPage() {
                 <button onClick={() => shuffleList(playable, context)} className="flex items-center gap-1 rounded-pill bg-quinary px-3.5 py-1.5 type-callout-emphasized text-primary">
                   <Shuffle size={13} /> Shuffle
                 </button>
+                <button onClick={() => void clearAll()} className="rounded-pill bg-red/15 px-3 py-1.5 type-callout text-red">
+                  Clear
+                </button>
               </>
             )}
           </div>
@@ -182,35 +208,33 @@ export default function LocalMusicPage() {
 
         <section className={settingsUi.group}>
           {tracks.length === 0 ? (
-            <p className="p-4 type-callout text-secondary">No local tracks uploaded yet (or toggle "Hide clips &lt; 30s" off to show short files).</p>
+            <p className="p-4 type-callout text-secondary">
+              No device-local tracks indexed yet (or toggle "Hide clips &lt; 30s" off to show short files).
+            </p>
           ) : tab === 'songs' ? (
-            tracks.map((t, idx) => {
-              const isLossless = /flac|alac|wav/i.test(t.mimeType);
-              return (
-                <div key={t.id} className={settingsUi.row}>
-                  <button onClick={() => playList(playable, idx, context)} className="flex min-w-0 flex-1 items-center gap-3 text-start">
-                    {t.artworkUrl ? (
-                      <Artwork src={t.artworkUrl} displayWidth={36} radius="var(--radius-artwork-small)" />
-                    ) : (
-                      <div className="grid size-9 shrink-0 place-items-center rounded-[8px] bg-quinary text-key">
-                        <Music size={16} />
-                      </div>
-                    )}
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate type-body-emphasized text-primary">{t.title}</div>
-                      <div className="truncate type-callout text-secondary">
-                        {t.artist} {t.album ? `· ${t.album}` : ''}
-                        {isLossless ? ' · LOSSLESS' : t.bitrate ? ` · ${t.bitrate}kbps` : ''}
-                      </div>
+            tracks.map((t, idx) => (
+              <div key={t.id} className={settingsUi.row}>
+                <button onClick={() => playList(playable, idx, context)} className="flex min-w-0 flex-1 items-center gap-3 text-start">
+                  {t.artworkUrl ? (
+                    <Artwork src={t.artworkUrl} displayWidth={36} radius="var(--radius-artwork-small)" />
+                  ) : (
+                    <div className="grid size-9 shrink-0 place-items-center rounded-[8px] bg-quinary text-key">
+                      <Music size={16} />
                     </div>
-                    <span className="type-callout tabular-nums text-secondary">{formatDuration(t.durationSec)}</span>
-                  </button>
-                  <button onClick={() => void removeTrack(t.id)} className="p-1.5 text-tertiary hover:text-red" aria-label={`Delete ${t.title}`}>
-                    <Trash2 size={15} />
-                  </button>
-                </div>
-              );
-            })
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate type-body-emphasized text-primary">{t.title}</div>
+                    <div className="truncate type-callout text-secondary">
+                      {t.artist} {t.album ? `· ${t.album}` : ''} · {formatQualityTag(t)}
+                    </div>
+                  </div>
+                  <span className="type-callout tabular-nums text-secondary">{formatDuration(t.durationSec)}</span>
+                </button>
+                <button onClick={() => void removeTrack(t.id)} className="p-1.5 text-tertiary hover:text-red" aria-label={`Remove ${t.title}`}>
+                  <Trash2 size={15} />
+                </button>
+              </div>
+            ))
           ) : tab === 'artists' ? (
             artistGroups.map(([artist, items]) => (
               <button

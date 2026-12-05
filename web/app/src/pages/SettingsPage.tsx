@@ -10,7 +10,7 @@ import { BasaExtraSettingsSections } from './SettingsExtraSections';
 import { useYtAuth } from '@/extension/useYtAuth';
 import { useParty } from '@/party/useParty';
 import { useHistorySettings } from '@/playback/historyReporting';
-import { CROSSFADE_CHOICES, usePlayer } from '@/state/player';
+import { usePlayer } from '@/state/player';
 import { AppleMusicIntegration, AppleMusicToggles, CanvasToggle, DiscordIntegration, LyricSourcesAccess, SpotifyIntegration, Toggle } from './IntegrationSettings';
 import { settingsUi } from './settingsStyles';
 
@@ -142,16 +142,28 @@ export default function SettingsPage() {
             checked={autoplay}
             onChange={setAutoplay}
           />
-          <label className={settingsUi.controlRow}>
-            <span>Crossfade</span>
-            <select className={settingsUi.select} value={crossfadeSec} onChange={(e) => setCrossfade(Number(e.currentTarget.value))}>
-              {CROSSFADE_CHOICES.map((seconds) => (
-                <option key={seconds} value={seconds}>
-                  {seconds === 0 ? 'Off' : `${seconds} seconds`}
-                </option>
-              ))}
-            </select>
-          </label>
+          <div className={settingsUi.controlRow}>
+            <span>Crossfade ({crossfadeSec === 0 ? 'Gapless Off' : `${crossfadeSec}s`})</span>
+            <div className="flex items-center gap-3">
+              <input
+                type="range"
+                min={0}
+                max={12}
+                step={1}
+                aria-label="Crossfade seconds"
+                value={crossfadeSec}
+                onChange={(e) => setCrossfade(Number(e.currentTarget.value))}
+                className="w-32 accent-[#fa2d48]"
+              />
+              <select className={settingsUi.select} value={crossfadeSec} onChange={(e) => setCrossfade(Number(e.currentTarget.value))}>
+                {Array.from({ length: 13 }, (_, seconds) => (
+                  <option key={seconds} value={seconds}>
+                    {seconds === 0 ? 'Off (Gapless)' : `${seconds}s`}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
         </section>
 
         <h2 className={settingsUi.sectionHeader}>Lyrics</h2>

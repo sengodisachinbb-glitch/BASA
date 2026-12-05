@@ -6,7 +6,7 @@ import { Menu, MenuHeader, MenuItem, MenuSeparator } from '@/components/Menu';
 import { Artwork } from '@/components/music/Artwork';
 import { formatDuration } from '@/components/music/links';
 import { useSleepTimer } from '@/playback/audio/playerIntegration';
-import { useNerdStats } from '@/playback/audio/nerdStats';
+import { qualityTierLabel, useNerdStats } from '@/playback/audio/nerdStats';
 import { autoplaySectionStart, upcomingUserQueueIndices, type QueueEntry } from '@/playback/queue/timeline';
 import { useAppSettings } from '@/state/appSettings';
 import { CROSSFADE_CHOICES, usePlayer } from '@/state/player';
@@ -216,6 +216,10 @@ export function UpNext() {
       {showNerdStats && (
         <div className="mx-4 mb-2 rounded-[10px] border border-separator bg-quinary px-3 py-2 type-footnote text-secondary">
           <div className="flex justify-between">
+            <span>Quality Tier</span>
+            <span className="font-mono text-key">{qualityTierLabel(nerd)}</span>
+          </div>
+          <div className="flex justify-between">
             <span>Source / Transport</span>
             <span className="font-mono text-primary">{nerd.client} · {nerd.transportMode}</span>
           </div>
@@ -226,9 +230,11 @@ export function UpNext() {
             </span>
           </div>
           <div className="flex justify-between">
-            <span>Sample Rate / Latency</span>
+            <span>Sample / Bit Depth / Latency</span>
             <span className="font-mono text-primary">
-              {nerd.sampleRateHz ? `${nerd.sampleRateHz} Hz` : '—'} {nerd.latencyMs !== null ? `· ${nerd.latencyMs} ms` : ''}
+              {nerd.sampleRateHz ? `${nerd.sampleRateHz} Hz` : '—'}
+              {nerd.bitDepth ? ` / ${nerd.bitDepth}-bit` : ''}
+              {nerd.latencyMs !== null ? ` · ${nerd.latencyMs} ms` : ''}
             </span>
           </div>
           <div className="truncate text-tertiary">Automix: {nerd.automixStatus}</div>

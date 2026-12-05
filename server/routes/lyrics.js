@@ -184,21 +184,40 @@ export function createLyricsRouter() {
       }
     }
 
-    // Fallback to MyMemory free translation endpoint if Google rate-limits (HTTP 429)
+    // Browser-resilience fallback to MyMemory ONLY when Google translates HTTP 429s
     try {
-      const sampleLines = lines.slice(0, 40);
       const sep = ' ||| ';
-      const qText = sampleLines.join(sep).slice(0, 480);
-      const mmUrl = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(qText)}&langpair=${encodeURIComponent(`autodetect|${targetLang}`)}`;
-      const mmResp = await fetch(mmUrl, { headers: { 'User-Agent': 'BASA/2.0' }, signal: AbortSignal.timeout(8000) });
-      if (mmResp.ok) {
+      const chunks = [];
+      let cur = [];
+      let curLen = 0;
+      for (const line of lines.slice(0, 60)) {
+        const nextLen = curLen + line.length + sep.length;
+        if (cur.length > 0 && nextLen > 440) {
+          chunks.push(cur);
+          cur = [];
+          curLen = 0;
+        }
+        cur.push(line);
+        curLen += line.length + sep.length;
+      }
+      if (cur.length > 0) chunks.push(cur);
+
+      const translatedOut = [];
+      let detectedLang = null;
+      for (const chunk of chunks) {
+        const mmUrl = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(chunk.join(sep))}&langpair=${encodeURIComponent(`autodetect|${targetLang}`)}`;
+        const mmResp = await fetch(mmUrl, { headers: { 'User-Agent': 'BASA/2.0' }, signal: AbortSignal.timeout(8000) });
+        if (!mmResp.ok) break;
         const mmJson = await mmResp.json();
-        const translatedJoined = mmJson?.responseData?.translatedText || '';
-        const parts = translatedJoined.split(/\s*\|\|\|\s*/);
+        if (!detectedLang && mmJson?.responseData?.detectedLanguage) detectedLang = mmJson.responseData.detectedLanguage;
+        const parts = String(mmJson?.responseData?.translatedText || '').split(/\s*\|\|\|\s*/);
+        chunk.forEach((orig, idx) => translatedOut.push((parts[idx] ?? orig).trim()));
+      }
+      if (translatedOut.length > 0) {
         const resultPayload = {
           targetLang,
-          detectedLang: mmJson?.responseData?.detectedLanguage || null,
-          translations: lines.map((orig, i) => (parts[i] ?? orig).trim()),
+          detectedLang,
+          translations: lines.map((orig, i) => translatedOut[i] ?? orig.trim()),
           romanizations: lines.map(() => ''),
         };
         await run(

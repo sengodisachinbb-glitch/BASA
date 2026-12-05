@@ -138,7 +138,7 @@ export const DEFAULT_APP_SETTINGS: AppSettingsData = {
   scrobbleDelaySeconds: 180,
   scrobblePrimaryArtistOnly: false,
 
-  jiosaavnOptIn: true,
+  jiosaavnOptIn: false,
   filterNonMusicAudio: true,
   audioCacheLimitMb: 512,
   pinnedPlaylists: [],

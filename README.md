@@ -18,8 +18,8 @@
 
 - **Unified Extension-Free Streaming & Offline Audio**
   - Search, browse Home & Explore, artists, albums, playlists, and radios directly via the integrated InnerTube gateway (`/api/ytmusic/bridge` & `/api/ytmusic/stream/:videoId`) — works in **Chrome, Firefox, Edge, Safari, and Mobile browsers** without requiring an external browser extension (optional companion extension still supported).
-  - Direct lossless/HD playback from **Local Audio Files** (FLAC, ALAC, WAV, M4A, MP3, Opus with ID3/Vorbis tag extraction & album artwork), **External Addons / Modules**, **WebDAV Media Shares**, **JioSaavn** (opt-in 320kbps AAC), and **IndexedDB + CacheStorage Offline Caching**.
-  - Interactive **Stats for Nerds** telemetry (codec, client, bitrate, sample rate, DSP pipeline, latency) & **Audio Output Device Picker** (`setSinkId` in supported browsers).
+  - Direct playback from **Device-Local Audio Files** (FLAC, ALAC, WAV, M4A, MP3, Opus indexed in browser IndexedDB — never uploaded to any server), **External Addons / Modules**, **WebDAV Media Shares**, **JioSaavn** (opt-in compressed AAC up to 320 kbps), and **IndexedDB + CacheStorage Offline Caching**.
+  - Interactive **Stats for Nerds** telemetry (measured codec/lossless classification, client, bitrate, sample rate, bit depth, DSP pipeline, latency) & **Audio Output Device Picker** (`setSinkId` in supported browsers).
 - **Real-Time Web Audio DSP Engine & Smart Automix**
   - **10-Filter Biquad Cascade**: 7-band manual parametric/shelf equalizer (`60Hz`–`14kHz`, `±12 dB`, **all 16 BASA presets**), plus **Dynamic X/Y TonePad** (`Warm/Bright` tilt & `Broad/Focused` contour) with automatic make-up pre-amp gain.
   - **Live Spectrum Visualizer Canvas + Frequency Response SVG Curve**.

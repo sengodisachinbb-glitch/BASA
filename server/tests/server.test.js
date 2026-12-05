@@ -5,11 +5,10 @@ import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import WebSocket from 'ws';
 
-// Use isolated temp DB + uploads dir so tests never touch dev data
+// Use isolated temp DB so tests never touch dev data
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'basa-test-'));
 process.env.BASA_DATA_DIR = tmpDir;
 process.env.BASA_DB_PATH = path.join(tmpDir, 'test.db');
-process.env.BASA_UPLOADS_DIR = path.join(tmpDir, 'uploads');
 process.env.NODE_ENV = 'test';
 
 const { createBasaServer } = await import('../index.js');

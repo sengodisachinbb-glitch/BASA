@@ -21,6 +21,8 @@ import { VideoSurface } from '@/components/music/VideoSurface';
 import { useTrackMotion } from '@/data/apple/motionArt';
 import { sizedArtwork } from '@/lib/artwork';
 import { useLyrics } from '@/lyrics/useLyrics';
+import { isTrulyLossless, qualityTierLabel, useNerdStats } from '@/playback/audio/nerdStats';
+import { useAppSettings } from '@/state/appSettings';
 import { usePlayer } from '@/state/player';
 import { useUi } from '@/state/ui';
 import { useHasVideo, useVideo } from '@/state/video';
@@ -140,6 +142,8 @@ export function FullScreenPlayer() {
   const playing = usePlayer((s) => s.status === 'playing' || s.status === 'buffering');
   const setFullScreen = useUi((s) => s.setFullScreen);
   const lyrics = useLyrics();
+  const nerd = useNerdStats();
+  const showNerdStats = useAppSettings((s) => s.showNerdStats);
   const video = useHasVideo(nowPlaying?.videoId);
   // The right-hand column: the lyrics, Up Next, or nothing. Lyrics toggle bottom left, Up Next bottom right.
   // A music video opens on its own, without the lyrics.
@@ -352,6 +356,17 @@ export function FullScreenPlayer() {
           </div>
 
           <Scrubber />
+          {(showNerdStats || isTrulyLossless(nerd)) && (
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-[8px] bg-white/10 px-2.5 py-1.5 type-footnote text-secondary">
+              <span className="font-medium text-primary">
+                {qualityTierLabel(nerd)}
+                {nerd.codec !== '—' ? ` · ${nerd.codec}` : ''}
+                {nerd.bitDepth && nerd.sampleRateHz ? ` · ${nerd.bitDepth}-bit/${(nerd.sampleRateHz / 1000).toFixed(1).replace(/\.0$/, '')}kHz` : ''}
+                {!nerd.lossless && nerd.bitrateKbps ? ` · ${nerd.bitrateKbps} kbps` : ''}
+              </span>
+              {showNerdStats && <span className="font-mono text-tertiary">{nerd.client} · {nerd.latencyMs ?? 0}ms</span>}
+            </div>
+          )}
           <Transport />
         </section>
 

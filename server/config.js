@@ -22,10 +22,8 @@ function resolveFromRoot(p, fallback) {
 
 export const DATA_DIR = resolveFromRoot(process.env.BASA_DATA_DIR, './server/data');
 export const DB_PATH = resolveFromRoot(process.env.BASA_DB_PATH, './server/data/basa.db');
-export const UPLOADS_DIR = resolveFromRoot(process.env.BASA_UPLOADS_DIR, './server/uploads');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
-fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
 function loadOrCreateLocalSecret(filename, envValue, isProd) {
   if (envValue && envValue.trim().length >= 16) return envValue.trim();
@@ -69,7 +67,6 @@ export const config = {
   port: intEnv('PORT', 3000),
   publicBaseUrl: (process.env.PUBLIC_BASE_URL || `http://localhost:${intEnv('PORT', 3000)}`).replace(/\/+$/, ''),
   dbPath: DB_PATH,
-  uploadsDir: UPLOADS_DIR,
   jwtSecret: loadOrCreateLocalSecret('.jwt_secret', process.env.JWT_SECRET, IS_PROD),
   tokenEncryptionSecret: loadOrCreateLocalSecret('.token_secret', process.env.TOKEN_ENCRYPTION_SECRET, IS_PROD),
   google: {
