@@ -1,0 +1,19 @@
+{
+  "name": "basa-web",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.11.2",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "pnpm --filter @basa/app dev",
+    "dev:ext": "pnpm --filter @basa/extension dev",
+    "dev:ext:firefox": "pnpm --filter @basa/extension dev:firefox",
+    "build": "pnpm -r build",
+    "build:site": "pnpm --filter @basa/extension package && pnpm --filter @basa/app build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "fixtures": "node scripts/capture-fixtures.mjs"
+  }
+}

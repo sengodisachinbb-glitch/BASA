@@ -1,0 +1,375 @@
+import type { DetectedExtension } from '@basa/shared/bridge';
+import { getBridge } from '@/extension/bridge';
+import { extensionQueryKey } from '@/extension/useExtension';
+import { queryClient } from '@/lib/queryClient';
+import { activeAudioQuality, getCachedMediaUrl, resolveStreamPathForTrack } from '@/lib/offlineCache';
+import { ANNA_NAGAR_FIGURES_VIDEO_ID } from '@/data/music/promoted';
+import type { LoadedTrack, VideoStream } from '@/playback/youtube/engine';
+import { YouTubeEngine, SupersededError } from '@/playback/youtube/engine';
+import { trackLog } from '../trackLog';
+import { dspEngine } from './dspChain';
+import { useNerdStats } from './nerdStats';
+
+function isExtensionYouTubeReady(): boolean {
+  const ext = queryClient.getQueryData<DetectedExtension | null>(extensionQueryKey);
+  return Boolean(getBridge() && ext?.info.capabilities.includes('yt'));
+}
+
+function isStandardYouTubeId(id: string): boolean {
+  return /^[A-Za-z0-9_-]{11}$/.test(id);
+}
+
+interface StreamInfoJson {
+  videoId: string;
+  itag?: number;
+  client?: string;
+  mimeType?: string;
+  fullMimeType?: string;
+  bitrateKbps?: number | null;
+  sampleRate?: number | null;
+  channels?: number;
+  loudnessDb?: number | null;
+  durationSec?: number | null;
+  streamPath?: string;
+}
+
+/**
+ * Unified deck engine:
+ * - Checks IndexedDB/CacheStorage offline audio first (zero-network offline playback).
+ * - Handles Local audio (`local:*`), Addons (`src:*`), JioSaavn (`saavn:*`), WebDAV (`webdav:*`).
+ * - When the optional Companion Extension IS active on a YouTube videoId, uses YouTubeEngine (Shaka+SABR).
+ * - Otherwise seamlessly streams YouTube audio through BASA's own CORS-clean backend proxy (`/api/ytmusic/stream/:id`).
+ */
+export class UnifiedAudioEngine {
+  readonly audio: HTMLAudioElement;
+  private ytEngine: YouTubeEngine;
+  private loadSeq = 0;
+  private currentVideoId: string | null = null;
+  private objectUrlToRevoke: string | null = null;
+
+  onFatal: ((videoId: string, message: string) => void) | null = null;
+  onRecovered: ((track: LoadedTrack) => void) | null = null;
+
+  constructor(audio: HTMLAudioElement) {
+    this.audio = audio;
+    this.ytEngine = new YouTubeEngine(audio);
+    this.ytEngine.onFatal = (videoId, message) => this.onFatal?.(videoId, message);
+    this.ytEngine.onRecovered = (track) => this.onRecovered?.(track);
+  }
+
+  async warm(): Promise<void> {
+    if (isExtensionYouTubeReady()) {
+      await this.ytEngine.warm().catch(() => {});
+    }
+  }
+
+  async load(videoId: string, opts: { startSec?: number; autoplay?: boolean } = {}): Promise<LoadedTrack> {
+    const startSec = opts.startSec ?? 0;
+    const autoplay = opts.autoplay ?? true;
+    const seq = ++this.loadSeq;
+    await dspEngine.resume().catch(() => {});
+
+    // 1. Offline CacheStorage hit works regardless of network / source
+    const cached = await getCachedMediaUrl(videoId);
+    if (seq !== this.loadSeq) {
+      if (cached) URL.revokeObjectURL(cached.url);
+      throw new SupersededError();
+    }
+    if (cached) {
+      await this.stopDirect();
+      await this.ytEngine.stop().catch(() => {});
+      this.objectUrlToRevoke = cached.url;
+      this.currentVideoId = videoId;
+      useNerdStats.getState().updateStats({
+        activeSource: videoId.startsWith('local:') ? 'local' : videoId.startsWith('saavn:') ? 'jiosaavn' : 'youtube',
+        transportMode: 'direct-local',
+        client: 'OFFLINE_CACHE',
+        container: cached.entry.mimeType,
+        codec: cached.entry.mimeType,
+        bitrateKbps: null,
+        sampleRateHz: dspEngine.getContext()?.sampleRate ?? 48000,
+        loudnessDb: null,
+      });
+      dspEngine.setTrackLoudnessDb(null);
+      return this.loadDirectMediaUrl(videoId, cached.url, {
+        startSec,
+        autoplay,
+        title: cached.entry.track.title,
+        author: cached.entry.track.artists.map((a) => a.name).join(', '),
+        durationSec: cached.entry.track.durationSec ?? 0,
+        thumbnails: cached.entry.track.thumbnail ? [{ url: cached.entry.track.thumbnail, width: 512, height: 512 }] : [],
+        formatLabel: `OFFLINE ${cached.entry.mimeType}`,
+      });
+    }
+
+    // 2. Non-YouTube providers (`local:`, `src:`, `saavn:`, `webdav:`) always use direct/backend streaming
+    if (!isStandardYouTubeId(videoId)) {
+      await this.ytEngine.stop().catch(() => {});
+      return this.loadNonYoutube(videoId, startSec, autoplay, seq);
+    }
+
+    // 3. Standard YouTube ID with companion extension available: try SABR/Shaka first, fallback to backend stream on failure
+    if (isExtensionYouTubeReady()) {
+      try {
+        await this.stopDirect();
+        const loaded = await this.ytEngine.load(videoId, { startSec, autoplay });
+        if (seq !== this.loadSeq) throw new SupersededError();
+        this.currentVideoId = videoId;
+        dspEngine.setTrackLoudnessDb(loaded.loudnessDb);
+        useNerdStats.getState().updateStats({
+          activeSource: 'youtube',
+          transportMode: 'extension-sabr',
+          client: loaded.client,
+          container: loaded.format.split(' ')[1] ?? 'webm/mp4',
+          codec: loaded.format,
+          bitrateKbps: null,
+          sampleRateHz: dspEngine.getContext()?.sampleRate ?? 48000,
+          loudnessDb: loaded.loudnessDb,
+        });
+        return loaded;
+      } catch (err) {
+        if (err instanceof SupersededError) throw err;
+        trackLog.w(`Extension stream fell back to BASA Server: ${err instanceof Error ? err.message : String(err)}`, videoId);
+      }
+    }
+
+    // 4. Built-in BASA Server YouTube stream (works seamlessly in any browser without extension)
+    await this.ytEngine.stop().catch(() => {});
+    if (seq !== this.loadSeq) throw new SupersededError();
+    return this.loadYoutubeViaBackend(videoId, startSec, autoplay, seq);
+  }
+
+  private async loadNonYoutube(videoId: string, startSec: number, autoplay: boolean, seq: number): Promise<LoadedTrack> {
+    await this.stopDirect();
+    this.currentVideoId = videoId;
+    const streamPath = resolveStreamPathForTrack({ videoId });
+
+    if (videoId.startsWith('src:')) {
+      // Check if addon returns a DASH manifest instead of direct audio URL
+      const metaResp = await fetch(`${streamPath}&meta=1`, { credentials: 'include' }).catch(() => null);
+      if (seq !== this.loadSeq) throw new SupersededError();
+      const meta = metaResp && metaResp.ok ? ((await metaResp.json()) as { manifest?: string; bitrate?: number; sampleRate?: number; bitDepth?: number; codec?: string; format?: string }) : null;
+      useNerdStats.getState().updateStats({
+        activeSource: 'addon',
+        transportMode: meta?.manifest ? 'dash' : 'backend-stream',
+        client: 'ADDON',
+        container: meta?.format || 'audio',
+        codec: meta?.codec || meta?.format || 'addon-stream',
+        bitrateKbps: meta?.bitrate ?? null,
+        sampleRateHz: meta?.sampleRate ?? 48000,
+        bitDepth: meta?.bitDepth ?? null,
+        loudnessDb: null,
+      });
+      if (meta?.manifest) {
+        const shaka = (await import('shaka-player/dist/shaka-player.compiled')).default;
+        const player = new shaka.Player();
+        await player.attach(this.audio);
+        await player.load(`data:application/dash+xml;base64,${btoa(meta.manifest)}`, startSec, 'application/dash+xml');
+        if (autoplay) await this.audio.play();
+        return {
+          videoId,
+          title: '',
+          author: '',
+          durationSec: Number.isFinite(this.audio.duration) ? this.audio.duration : 0,
+          thumbnails: [],
+          client: 'VISIONOS' as LoadedTrack['client'],
+          format: `ADDON DASH ${meta.codec || ''}`.trim(),
+          loudnessDb: null,
+        };
+      }
+    } else if (videoId.startsWith('local:')) {
+      useNerdStats.getState().updateStats({
+        activeSource: 'local',
+        transportMode: 'direct-local',
+        client: 'LOCAL_LIBRARY',
+        container: 'Local File',
+        codec: 'Browser Native',
+        bitrateKbps: null,
+        sampleRateHz: dspEngine.getContext()?.sampleRate ?? 48000,
+        loudnessDb: null,
+      });
+    } else if (videoId.startsWith('saavn:')) {
+      useNerdStats.getState().updateStats({
+        activeSource: 'jiosaavn',
+        transportMode: 'backend-stream',
+        client: 'JIOSAAVN',
+        container: 'mp4',
+        codec: 'AAC',
+        bitrateKbps: 320,
+        sampleRateHz: 44100,
+        loudnessDb: null,
+      });
+    } else if (videoId.startsWith('webdav:')) {
+      useNerdStats.getState().updateStats({
+        activeSource: 'webdav',
+        transportMode: 'backend-stream',
+        client: 'WEBDAV',
+        container: 'Remote DAV',
+        codec: 'Audio',
+        bitrateKbps: null,
+        sampleRateHz: dspEngine.getContext()?.sampleRate ?? 48000,
+        loudnessDb: null,
+      });
+    }
+
+    dspEngine.setTrackLoudnessDb(null);
+    return this.loadDirectMediaUrl(videoId, streamPath, {
+      startSec,
+      autoplay,
+      title: '',
+      author: '',
+      durationSec: 0,
+      thumbnails: [],
+      formatLabel: videoId.startsWith('local:') ? 'Local Audio' : videoId.startsWith('saavn:') ? 'JioSaavn AAC 320kbps' : 'External Source',
+    });
+  }
+
+  private async loadYoutubeViaBackend(videoId: string, startSec: number, autoplay: boolean, seq: number): Promise<LoadedTrack> {
+    await this.stopDirect();
+    this.currentVideoId = videoId;
+    const quality = activeAudioQuality();
+
+    let info: StreamInfoJson | null = null;
+    try {
+      const resp = await fetch(`/api/ytmusic/stream-info/${encodeURIComponent(videoId)}?quality=${encodeURIComponent(quality)}`, {
+        credentials: 'include',
+      });
+      if (resp.ok) info = (await resp.json()) as StreamInfoJson;
+    } catch {
+      // Still attempt direct stream URL
+    }
+    if (seq !== this.loadSeq) throw new SupersededError();
+
+    const streamUrl = info?.streamPath || `/api/ytmusic/stream/${encodeURIComponent(videoId)}?quality=${encodeURIComponent(quality)}`;
+    const loudness = typeof info?.loudnessDb === 'number' ? info.loudnessDb : null;
+    dspEngine.setTrackLoudnessDb(loudness);
+
+    useNerdStats.getState().updateStats({
+      activeSource: 'youtube',
+      transportMode: 'backend-stream',
+      client: info?.client || 'BASA_SERVER',
+      container: info?.mimeType || 'audio/webm',
+      codec: info?.fullMimeType || info?.mimeType || 'opus',
+      bitrateKbps: info?.bitrateKbps ?? null,
+      sampleRateHz: info?.sampleRate ?? 48000,
+      bitDepth: null,
+      channels: info?.channels ?? 2,
+      loudnessDb: loudness,
+    });
+
+    trackLog.i(`stream: ${info?.client ?? 'SERVER'} ${info?.itag ?? ''} ${info?.mimeType ?? ''} ${info?.bitrateKbps ?? '?'}kbps`, videoId);
+
+    return this.loadDirectMediaUrl(videoId, streamUrl, {
+      startSec,
+      autoplay,
+      title: '',
+      author: '',
+      durationSec: info?.durationSec ?? 0,
+      thumbnails: [],
+      formatLabel: `${info?.client ?? 'SERVER'} ${info?.itag ?? ''} ${info?.mimeType ?? ''} ${info?.bitrateKbps ?? ''}kbps`.trim(),
+      loudnessDb: loudness,
+    });
+  }
+
+  private async loadDirectMediaUrl(
+    videoId: string,
+    url: string,
+    meta: {
+      startSec: number;
+      autoplay: boolean;
+      title: string;
+      author: string;
+      durationSec: number;
+      thumbnails: { url: string; width: number; height: number }[];
+      formatLabel: string;
+      loudnessDb?: number | null;
+    },
+  ): Promise<LoadedTrack> {
+    const audio = this.audio;
+    audio.src = url;
+    audio.load();
+
+    await new Promise<void>((resolve, reject) => {
+      if (audio.readyState >= HTMLMediaElement.HAVE_METADATA) {
+        resolve();
+        return;
+      }
+      const cleanup = () => {
+        audio.removeEventListener('loadedmetadata', onMeta);
+        audio.removeEventListener('canplay', onMeta);
+        audio.removeEventListener('error', onErr);
+      };
+      const onMeta = () => {
+        cleanup();
+        resolve();
+      };
+      const onErr = () => {
+        cleanup();
+        reject(new Error(`Audio stream failed to load (${audio.error?.message || `code ${audio.error?.code ?? '?'}`})`));
+      };
+      audio.addEventListener('loadedmetadata', onMeta, { once: true });
+      audio.addEventListener('canplay', onMeta, { once: true });
+      audio.addEventListener('error', onErr, { once: true });
+    });
+
+    if (meta.startSec > 0 && Number.isFinite(meta.startSec)) {
+      audio.currentTime = meta.startSec;
+    }
+    if (meta.autoplay) {
+      await audio.play().catch((err: unknown) => {
+        // Autoplay policy block shouldn't look like dead stream; user gesture unpauses
+        trackLog.w(`Playback waiting for gesture: ${err instanceof Error ? err.message : String(err)}`, videoId);
+      });
+    }
+
+    const durationSec = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : meta.durationSec;
+
+    return {
+      videoId,
+      title: meta.title,
+      author: meta.author,
+      durationSec,
+      thumbnails: meta.thumbnails,
+      client: 'VISIONOS' as LoadedTrack['client'],
+      format: meta.formatLabel,
+      loudnessDb: meta.loudnessDb ?? null,
+    };
+  }
+
+  async videoStream(): Promise<VideoStream | null> {
+    if (isExtensionYouTubeReady()) {
+      const extStream = await this.ytEngine.videoStream().catch(() => null);
+      if (extStream) return extStream;
+    }
+    const vid = this.currentVideoId;
+    if (!vid || !isStandardYouTubeId(vid)) return null;
+    // Allow Promoted Song (ANNA NAGAR FIGURES) and music videos via backend stream when video surface is shown
+    if (vid === ANNA_NAGAR_FIGURES_VIDEO_ID || !vid.startsWith('local:')) {
+      return {
+        videoId: vid,
+        manifest: `DIRECT_URL:/api/ytmusic/stream/${encodeURIComponent(vid)}?mode=video`,
+        aspect: 16 / 9,
+      };
+    }
+    return null;
+  }
+
+  private async stopDirect(): Promise<void> {
+    if (this.objectUrlToRevoke) {
+      URL.revokeObjectURL(this.objectUrlToRevoke);
+      this.objectUrlToRevoke = null;
+    }
+    if (this.audio.getAttribute('src')) {
+      this.audio.pause();
+      this.audio.removeAttribute('src');
+      this.audio.load();
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.loadSeq++;
+    this.currentVideoId = null;
+    await this.stopDirect();
+    await this.ytEngine.stop().catch(() => {});
+  }
+}

@@ -1,32 +1,26 @@
 {
-  "name": "basa",
-  "version": "1.0.0",
-  "description": "BASA - Premium Music Streaming Platform",
-  "main": "server.js",
+  "name": "basa-web-fullstack",
+  "version": "2.0.0",
+  "description": "BASA 2.0 — Complete Standalone Full-Stack Web Music Application",
+  "private": true,
+  "type": "module",
+  "license": "GPL-3.0-or-later",
+  "engines": {
+    "node": ">=22"
+  },
+  "workspaces": [
+    "server",
+    "web/shared",
+    "web/app"
+  ],
   "scripts": {
-    "start": "node server.js",
-    "dev": "node server.js"
-  },
-  "dependencies": {
-    "@distube/ytdl-core": "^4.16.12",
-    "@supabase/supabase-js": "^2.118.0",
-    "bcryptjs": "^2.4.3",
-    "cors": "^2.8.5",
-    "dotenv": "^16.4.5",
-    "express": "^4.21.0",
-    "jsonwebtoken": "^9.0.2",
-    "multer": "^1.4.5-lts.1",
-    "music-metadata": "^11.15.0",
-    "pg": "^8.23.1",
-    "play-dl": "^1.9.7",
-    "sql.js": "^1.11.0",
-    "uuid": "^11.0.0",
-    "ws": "^8.21.3",
-    "youtube-dl-exec": "^3.1.12",
-    "yt-search": "^2.13.1"
-  },
-  "devDependencies": {
-    "@electric-sql/pglite": "^0.5.14",
-    "fake-indexeddb": "^6.2.7"
+    "dev": "node server/index.js --dev",
+    "start": "node server/index.js",
+    "build": "npm --workspace=@basa/shared run typecheck && npm --workspace=@basa/app run build",
+    "preview": "npm run build && npm start",
+    "typecheck": "npm --workspace=@basa/shared run typecheck && npm --workspace=@basa/app run typecheck && npm --workspace=@basa/server run typecheck",
+    "test": "npm --workspace=@basa/shared run test && npm --workspace=@basa/app run test && npm --workspace=@basa/server run test",
+    "db:init": "node server/db/init.js",
+    "zip": "node server/scripts/create-portable-zip.js"
   }
 }
