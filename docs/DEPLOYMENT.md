@@ -34,7 +34,7 @@ In your Vercel Project (**Settings → Build & Deployment**):
 - **Install / Build / Output Overrides**: Leave UI overrides toggled **OFF** so Vercel uses `vercel.json`:
   - `services.web.root`: `web/app`
   - `services.web.framework`: `vite`
-  - `services.web.installCommand`: `cd ../.. && npm ci` (resolves `@basa/shared` npm workspace dependencies cleanly)
+  - `services.web.installCommand`: `cd ../.. && npm ci --include=dev` (resolves `@basa/shared` npm workspace dependencies and TypeScript/Vite devDependencies cleanly even when `NODE_ENV=production` is set)
   - `services.web.buildCommand`: `cd ../.. && npm run build`
   - `services.web.outputDirectory`: `dist`
 

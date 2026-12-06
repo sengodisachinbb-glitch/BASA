@@ -22,5 +22,8 @@
     "test": "npm --workspace=@basa/shared run test && npm --workspace=@basa/app run test && npm --workspace=@basa/server run test",
     "db:init": "node server/db/init.js",
     "zip": "node server/scripts/create-portable-zip.js"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2"
   }
 }
