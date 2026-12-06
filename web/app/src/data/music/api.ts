@@ -1,6 +1,7 @@
 import type { YTMusic, YTNodes } from 'youtubei.js/web';
 import { ytAuthSnapshot } from '@/extension/useYtAuth';
 import { apiFetch } from '@/lib/apiClient';
+import { isLocalPlaylistBrowseId, LocalPlaylistStore } from '@/lib/localPlaylistStore';
 import { isExactArtistMatch, normalizedArtistName } from '@/lib/artistCredits';
 import type { Candidate } from '@/playback/queue/builder';
 import { getInnertube, getMusicClient, getSignedInnertube } from '@/playback/youtube/innertube';
@@ -131,6 +132,25 @@ function playlistTracks(page: YTMusic.Playlist): Paged<Track[]> {
 }
 
 export async function fetchPlaylist(id: string): Promise<{ page: PlaylistPage; more: Paged<Track[]>['next'] }> {
+  // Handle IndexedDB LocalPlaylistStore playlists (`local:playlist:sp_local_<ts>`)
+  if (isLocalPlaylistBrowseId(id)) {
+    const local = await LocalPlaylistStore.getPlaylist(id);
+    if (!local) throw new Error('Local playlist not found');
+    const page: PlaylistPage = {
+      id: local.browseId,
+      title: local.title,
+      subtitle: 'Local Playlist • Saved on Device',
+      meta: `${local.tracks.length} songs`,
+      description: local.description || null,
+      thumbnail: local.artworkUrl || local.tracks[0]?.thumbnail || null,
+      artists: [{ name: 'Saved on Device', id: null }],
+      explicit: false,
+      library: null,
+      tracks: local.tracks,
+    };
+    return { page, more: null };
+  }
+
   // Handle local BASA SQLite playlists seamlessly alongside YouTube Music playlists
   if (id.startsWith('pl-')) {
     const { playlist } = await apiFetch<{
@@ -277,7 +297,7 @@ export async function fetchLibrary(section: LibrarySection): Promise<Paged<Brows
     return { data: { title, shelves: [], grid: [], tracks }, next: null };
   }
   if (section === 'playlists') {
-    const [{ playlists }, googleData] = await Promise.all([
+    const [{ playlists }, googleData, deviceSaved] = await Promise.all([
       apiFetch<{
         playlists: {
           id: string;
@@ -291,13 +311,14 @@ export async function fetchLibrary(section: LibrarySection): Promise<Paged<Brows
       apiFetch<{
         playlists?: { id: string; browseId?: string; title: string; artworkUrl: string | null; trackCount: number }[];
       }>('/api/integrations/google/library').catch(() => ({ playlists: [] })),
+      LocalPlaylistStore.listPlaylists().catch(() => []),
     ]);
     const importedYoutubeIds = new Set(
       playlists
         .filter((p) => p.sourceType === 'youtube' && p.externalId)
         .map((p) => p.externalId!),
     );
-    const localItems: MusicItem[] = playlists.map((p) => ({
+    const localDbItems: MusicItem[] = playlists.map((p) => ({
       id: p.id,
       kind: 'playlist',
       title: p.title,
@@ -314,6 +335,18 @@ export async function fetchLibrary(section: LibrarySection): Promise<Paged<Brows
             ? `YouTube · ${p.trackCount ?? 0} songs`
             : `${p.trackCount ?? 0} songs`,
     }));
+    const deviceLocalItems: MusicItem[] = deviceSaved.map((p) => ({
+      id: p.browseId,
+      kind: 'playlist',
+      title: p.title,
+      artists: [],
+      album: null,
+      durationSec: null,
+      explicit: false,
+      thumbnail: p.artworkUrl,
+      wide: false,
+      subtitle: `Local Device · ${p.tracks.length} songs`,
+    }));
     const googleItems: MusicItem[] = (googleData.playlists || [])
       .filter((g) => !importedYoutubeIds.has(g.id))
       .map((p) => ({
@@ -328,7 +361,7 @@ export async function fetchLibrary(section: LibrarySection): Promise<Paged<Brows
         wide: false,
         subtitle: `YouTube Account · ${p.trackCount ?? 0} songs`,
       }));
-    return { data: { title, shelves: [], grid: [...localItems, ...googleItems], tracks: [] }, next: null };
+    return { data: { title, shelves: [], grid: [...deviceLocalItems, ...localDbItems, ...googleItems], tracks: [] }, next: null };
   }
   if (section === 'albums') {
     const { items } = await apiFetch<{ items: MusicItem[] }>('/api/library/collections');

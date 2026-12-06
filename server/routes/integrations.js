@@ -59,6 +59,42 @@ const YOUTUBE_READONLY_SCOPES = new Set([
   'https://www.googleapis.com/auth/youtube.force-ssl',
 ]);
 
+const YOUTUBE_WRITE_SCOPES = new Set([
+  'https://www.googleapis.com/auth/youtube',
+  'https://www.googleapis.com/auth/youtube.force-ssl',
+]);
+
+const SPOTIFY_PLAYLIST_ID_RE = /^[A-Za-z0-9]{22}$/;
+
+function isSpotifyHost(host) {
+  const clean = String(host || '').toLowerCase();
+  return clean === 'spotify.com' || clean.endsWith('.spotify.com');
+}
+
+function extractSpotifyPlaylistId(input) {
+  const trimmed = String(input || '').trim();
+  if (!trimmed) return null;
+  if (SPOTIFY_PLAYLIST_ID_RE.test(trimmed)) return trimmed;
+  if (trimmed.startsWith('spotify:playlist:')) {
+    const id = trimmed.slice('spotify:playlist:'.length).split('?')[0].split('/')[0].trim();
+    return SPOTIFY_PLAYLIST_ID_RE.test(id) ? id : null;
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  const scheme = parsed.protocol.replace(':', '').toLowerCase();
+  if (scheme !== 'http' && scheme !== 'https') return null;
+  if (!isSpotifyHost(parsed.hostname)) return null;
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  const idx = segments.indexOf('playlist');
+  if (idx === -1 || idx + 1 >= segments.length) return null;
+  const candidate = segments[idx + 1];
+  return SPOTIFY_PLAYLIST_ID_RE.test(candidate) ? candidate : null;
+}
+
 function parseGrantedScopes(scopeStr) {
   return String(scopeStr || '')
     .split(/[\s,]+/)
@@ -70,6 +106,10 @@ function hasYoutubeReadonlyScope(scopeStr) {
   const scopes = parseGrantedScopes(scopeStr);
   if (scopes.includes('youtube.readonly')) return true; // Legacy stored shorthand fallback from prior versions
   return scopes.some((s) => YOUTUBE_READONLY_SCOPES.has(s));
+}
+
+function hasYoutubeWriteScope(scopeStr) {
+  return parseGrantedScopes(scopeStr).some((s) => YOUTUBE_WRITE_SCOPES.has(s));
 }
 
 function isScopeExplicitlyMissingYoutube(scopeStr) {
@@ -409,7 +449,10 @@ export function createIntegrationsRouter() {
         scope: r.scope,
         needsReconnect: !!metadata.needsReconnect,
         lastError: metadata.lastError || null,
-        metadata,
+        metadata:
+          r.provider === 'google'
+            ? { ...metadata, hasYoutubeScope: hasYoutubeReadonlyScope(r.scope), hasYoutubeWriteScope: hasYoutubeWriteScope(r.scope) }
+            : metadata,
         updatedAt: r.updated_at,
       };
     }
@@ -451,6 +494,7 @@ export function createIntegrationsRouter() {
       });
     }
     const returnTo = sanitizeReturnTo(req.query.returnTo, '/settings/youtube');
+    const requestWrite = req.query.write === '1' || req.query.write === 'true';
     const { state, codeChallenge } = savePendingState(req.user.id, 'google', { returnTo });
     const u = new URL('https://accounts.google.com/o/oauth2/v2/auth');
     u.searchParams.set('client_id', config.google.clientId);
@@ -458,7 +502,13 @@ export function createIntegrationsRouter() {
     u.searchParams.set('response_type', 'code');
     u.searchParams.set('access_type', 'offline');
     u.searchParams.set('prompt', 'select_account consent');
-    u.searchParams.set('scope', 'openid profile email https://www.googleapis.com/auth/youtube.readonly');
+    u.searchParams.set(
+      'scope',
+      requestWrite
+        ? 'openid profile email https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/youtube.force-ssl'
+        : 'openid profile email https://www.googleapis.com/auth/youtube.readonly',
+    );
+    if (requestWrite) u.searchParams.set('include_granted_scopes', 'true');
     u.searchParams.set('code_challenge', codeChallenge);
     u.searchParams.set('code_challenge_method', 'S256');
     u.searchParams.set('state', state);
@@ -525,6 +575,7 @@ export function createIntegrationsRouter() {
           email: profile.email || null,
           grantedScopes: parseGrantedScopes(grantedScope),
           hasYoutubeScope,
+          hasYoutubeWriteScope: hasYoutubeWriteScope(grantedScope),
           needsReconnect: false,
           lastError: null,
           connectedAt: Date.now(),
@@ -1537,44 +1588,450 @@ export function createIntegrationsRouter() {
     res.json({ items: tracks, total: Number(data.total) || tracks.length, raw: rawItems.length });
   });
 
-  // Public open.spotify.com playlist/album embed importer (matches SpotifyImporter.kt without needing OAuth secrets)
+  // Create a real YouTube playlist and insert videoIds in order (MainViewModel.createPlaylistWithVideoIds)
+  router.post('/google/playlists', async (req, res) => {
+    const acc = await getAccount(req.user.id, 'google');
+    if (!acc) return res.status(401).json({ error: 'google_not_connected', message: 'Connect a Google account first.' });
+    if (!hasYoutubeWriteScope(acc.scope)) {
+      return res.status(403).json({
+        error: 'insufficient_write_permissions',
+        category: 'insufficient_permissions',
+        reason: 'insufficientWriteScope',
+        message: 'YouTube playlist creation requires write permission (youtube.force-ssl). Approve access or save locally instead.',
+      });
+    }
+    const accessToken = await validGoogleAccessToken(req.user.id);
+    if (!accessToken) {
+      return res.status(401).json({
+        error: 'reconnect_required',
+        category: 'expired_authorization',
+        message: 'Google authorization expired. Reconnect your Google account.',
+      });
+    }
+
+    const title = typeof req.body?.title === 'string' && req.body.title.trim() ? req.body.title.trim().slice(0, 150) : 'Imported Playlist';
+    const description = typeof req.body?.description === 'string' ? req.body.description.trim().slice(0, 1000) : 'Imported from Spotify into BASA';
+    const rawPrivacy = String(req.body?.privacy || 'private').toLowerCase();
+    const privacyStatus = ['public', 'unlisted', 'private'].includes(rawPrivacy) ? rawPrivacy : 'private';
+    const videoIds = Array.isArray(req.body?.videoIds)
+      ? req.body.videoIds.filter((id) => typeof id === 'string' && /^[A-Za-z0-9_-]{11}$/.test(id.trim())).map((id) => id.trim())
+      : [];
+
+    try {
+      const createResp = await fetch('https://www.googleapis.com/youtube/v3/playlists?part=snippet,status', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          snippet: { title, description },
+          status: { privacyStatus },
+        }),
+      });
+      if (!createResp.ok) {
+        const parsedErr = await parseGoogleApiError('playlists.insert', createResp);
+        if (parsedErr.category === 'expired_authorization') {
+          await markAccountReconnectRequired(acc, parsedErr.friendlyMessage);
+        }
+        return res.status(parsedErr.httpStatus >= 400 && parsedErr.httpStatus < 600 ? parsedErr.httpStatus : 502).json({
+          error: parsedErr.category,
+          category: parsedErr.category,
+          reason: parsedErr.reason,
+          message: parsedErr.friendlyMessage,
+          upstreamMessage: parsedErr.message,
+        });
+      }
+      const created = await createResp.json();
+      const playlistId = created.id;
+      let insertedCount = 0;
+      const failedItems = [];
+
+      for (let i = 0; i < videoIds.length; i++) {
+        const videoId = videoIds[i];
+        try {
+          const itemResp = await fetch('https://www.googleapis.com/youtube/v3/playlistItems?part=snippet', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              snippet: {
+                playlistId,
+                resourceId: { kind: 'youtube#video', videoId },
+              },
+            }),
+          });
+          if (itemResp.ok) {
+            insertedCount++;
+          } else {
+            const errInfo = await parseGoogleApiError('playlistItems.insert', itemResp);
+            failedItems.push({ index: i, videoId, reason: errInfo.reason, message: errInfo.friendlyMessage });
+          }
+        } catch (err) {
+          failedItems.push({ index: i, videoId, reason: 'network_error', message: String(err?.message || err) });
+        }
+      }
+
+      res.status(201).json({
+        ok: true,
+        playlistId,
+        browseId: `VL${playlistId}`,
+        title,
+        privacyStatus,
+        totalRequested: videoIds.length,
+        insertedCount,
+        failedItems,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: 'upstream_network_error',
+        category: 'upstream_network_error',
+        message: String(err?.message || err),
+      });
+    }
+  });
+
+  // Public open.spotify.com playlist embed importer (SpotifyImporter.kt + >100 pagination + limitation reporting)
   router.get('/spotify/public-playlist', async (req, res) => {
     const rawInput = typeof req.query.url === 'string' ? req.query.url.trim() : '';
-    const m = /(?:open\.spotify\.com\/playlist\/|^)([A-Za-z0-9]{10,40})/.exec(rawInput);
-    if (!m) return res.status(400).json({ error: 'invalid_playlist_url', message: 'Enter a valid Spotify playlist URL or ID' });
-    const playlistId = m[1];
+    const playlistId = extractSpotifyPlaylistId(rawInput);
+    if (!playlistId) {
+      return res.status(400).json({
+        error: 'invalid_playlist_url',
+        message: 'Enter a valid Spotify playlist URL, regional URL (/intl-xx/playlist/...), spotify:playlist: URI, or 22-character ID.',
+      });
+    }
     try {
       const resp = await fetch(`https://open.spotify.com/embed/playlist/${playlistId}`, {
-        headers: { 'User-Agent': 'Mozilla/5.0' },
-        signal: AbortSignal.timeout(10_000),
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+        },
+        signal: AbortSignal.timeout(12_000),
       });
-      if (!resp.ok) return res.status(resp.status).json({ error: 'spotify_embed_failed' });
+      if (!resp.ok) {
+        return res.status(resp.status).json({
+          error: 'spotify_embed_failed',
+          message: `Failed to load Spotify playlist embed (HTTP ${resp.status}). Make sure the playlist is public.`,
+        });
+      }
       const html = await resp.text();
       const nextDataMatch = /<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/.exec(html);
-      if (!nextDataMatch) return res.status(404).json({ error: 'playlist_data_unavailable' });
+      if (!nextDataMatch) {
+        return res.status(404).json({
+          error: 'playlist_data_unavailable',
+          message: 'Could not read Spotify playlist metadata. Make sure the playlist is public.',
+        });
+      }
       const json = JSON.parse(nextDataMatch[1]);
-      const entity = json?.props?.pageProps?.state?.data?.entity || {};
-      const trackList = entity.trackList || [];
-      const tracks = trackList
-        .filter((t) => t?.title)
+      const pageProps = json?.props?.pageProps || {};
+      const entity = pageProps?.state?.data?.entity || pageProps?.entity || {};
+      const trackList = Array.isArray(entity.trackList) ? entity.trackList : Array.isArray(entity.tracks) ? entity.tracks : [];
+      const coverUrl = entity.coverArt?.sources?.[0]?.url || null;
+
+      let tracks = trackList
+        .filter((t) => t?.title || t?.name)
         .map((t, idx) => ({
           id: String(t.uri || `sp-${idx}`).replace(/^spotify:track:/, ''),
-          title: t.title,
-          artist: t.subtitle || '',
-          album: null,
-          durationMs: Number(t.duration) || 0,
-          imageUrl: entity.coverArt?.sources?.[0]?.url || null,
-        }));
+          title: String(t.title || t.name || '').trim(),
+          artist:
+            typeof t.subtitle === 'string'
+              ? t.subtitle.trim()
+              : Array.isArray(t.artists)
+                ? t.artists.map((a) => a?.name || '').filter(Boolean).join(', ')
+                : '',
+          album: t.album?.name || null,
+          durationMs: Number(t.duration ?? t.duration_ms) || 0,
+          imageUrl: coverUrl,
+          isrc: t.external_ids?.isrc || null,
+          explicit: !!t.explicit,
+        }))
+        .filter((t) => t.title.length > 0);
+
+      let totalCount = Number(entity.totalCount ?? entity.trackCount) || tracks.length;
+      let truncated = false;
+      let limitationReason = null;
+
+      // Support >100 tracks cleanly without silent truncation:
+      // 1) If connected via official Spotify OAuth, paginate full /v1/playlists/{id}/tracks
+      // 2) Else try authorized embed session pagination if embed capped at 100 tracks
+      if (tracks.length >= 100 || (totalCount > 0 && totalCount > tracks.length)) {
+        let paginatedOk = false;
+        const oauthToken = await validSpotifyToken(req.user.id).catch(() => null);
+        if (oauthToken) {
+          try {
+            const oauthAll = [];
+            let offset = 0;
+            while (offset < 2500) {
+              const apiResp = await fetch(
+                `https://api.spotify.com/v1/playlists/${encodeURIComponent(playlistId)}/tracks?limit=50&offset=${offset}`,
+                { headers: { Authorization: `Bearer ${oauthToken}` }, signal: AbortSignal.timeout(10_000) },
+              );
+              if (!apiResp.ok) break;
+              const pageJson = await apiResp.json();
+              totalCount = Number(pageJson.total) || totalCount;
+              const rawItems = pageJson.items || [];
+              for (const entry of rawItems) {
+                const t = entry?.track;
+                if (!t || !t.name || t.is_local) continue;
+                oauthAll.push({
+                  id: t.id || `sp-${oauthAll.length}`,
+                  title: t.name,
+                  artist: (t.artists || []).map((a) => a.name).join(', '),
+                  album: t.album?.name || null,
+                  durationMs: Number(t.duration_ms) || 0,
+                  imageUrl: t.album?.images?.[0]?.url || coverUrl,
+                  isrc: t.external_ids?.isrc || null,
+                  explicit: !!t.explicit,
+                });
+              }
+              offset += rawItems.length;
+              if (rawItems.length === 0 || offset >= totalCount) {
+                paginatedOk = true;
+                break;
+              }
+            }
+            if (oauthAll.length > tracks.length) {
+              tracks = oauthAll;
+            }
+          } catch {
+            // Fall through to embed session pagination check
+          }
+        }
+
+        const embedToken = pageProps?.state?.settings?.session?.accessToken || null;
+        if (!paginatedOk && embedToken && tracks.length >= 100) {
+          try {
+            const extra = [];
+            let offset = tracks.length;
+            while (offset < 2500) {
+              const variables = JSON.stringify({
+                uri: `spotify:playlist:${playlistId}`,
+                offset,
+                limit: 100,
+                enableWatchFeedEntrypoint: false,
+              });
+              const extensions = JSON.stringify({
+                persistedQuery: {
+                  version: 1,
+                  sha256Hash: '19ff1327c29e99c208c86d7a9d8f1929cfdf3d3202a0ff4253c821f1901aa94d',
+                },
+              });
+              const pUrl = new URL('https://api-partner.spotify.com/pathfinder/v1/query');
+              pUrl.searchParams.set('operationName', 'fetchPlaylist');
+              pUrl.searchParams.set('variables', variables);
+              pUrl.searchParams.set('extensions', extensions);
+              const pResp = await fetch(pUrl, {
+                headers: {
+                  Authorization: `Bearer ${embedToken}`,
+                  'App-platform': 'WebPlayer',
+                  Accept: 'application/json',
+                },
+                signal: AbortSignal.timeout(10_000),
+              });
+              if (!pResp.ok) break;
+              const pJson = await pResp.json();
+              const content = pJson?.data?.playlistV2?.content;
+              const items = Array.isArray(content?.items) ? content.items : [];
+              if (!items.length) break;
+              totalCount = Number(content?.totalCount) || totalCount;
+              for (const item of items) {
+                const data = item?.itemV2?.data;
+                const title = String(data?.name || '').trim();
+                if (!title) continue;
+                const artist = Array.isArray(data?.artists?.items)
+                  ? data.artists.items.map((a) => a?.profile?.name || '').filter(Boolean).join(', ')
+                  : '';
+                const uri = String(data?.uri || '');
+                extra.push({
+                  id: uri.replace(/^spotify:track:/, '') || `sp-${tracks.length + extra.length}`,
+                  title,
+                  artist,
+                  album: data?.albumOfTrack?.name || null,
+                  durationMs: Number(data?.trackDuration?.totalMilliseconds) || 0,
+                  imageUrl: coverUrl,
+                  isrc: null,
+                  explicit: false,
+                });
+              }
+              offset += items.length;
+              if (offset >= totalCount) {
+                paginatedOk = true;
+                break;
+              }
+            }
+            if (extra.length > 0) {
+              tracks = [...tracks, ...extra];
+            }
+          } catch {
+            // Embed pagination rejected by Spotify; report limitation explicitly below
+          }
+        }
+
+        if (!paginatedOk && (tracks.length === 100 || totalCount > tracks.length)) {
+          truncated = true;
+          limitationReason =
+            'Spotify’s public embed stops at 100 tracks and did not allow unauthenticated pagination past track 100. Connect a Spotify account or import an Exportify CSV / Spotify data JSON snapshot to import the complete playlist.';
+        }
+      }
+
+      if (!tracks.length) {
+        return res.status(404).json({
+          error: 'empty_public_playlist',
+          message: 'No tracks found in this public Spotify playlist.',
+        });
+      }
+
       res.json({
         id: playlistId,
         name: entity.name || entity.title || 'Spotify Playlist',
         owner: entity.subtitle || null,
-        imageUrl: entity.coverArt?.sources?.[0]?.url || null,
+        imageUrl: coverUrl,
         tracks,
+        retrievedCount: tracks.length,
+        totalCount: Math.max(totalCount, tracks.length),
+        truncated,
+        limitationReason,
       });
     } catch (err) {
       res.status(502).json({ error: 'spotify_import_failed', message: String(err?.message || err) });
     }
+  });
+
+  // Subscription-free Exportify CSV / Spotify Account Data JSON snapshot parser fallback
+  router.post('/spotify/snapshot', (req, res) => {
+    const fileName = typeof req.body?.fileName === 'string' ? req.body.fileName.trim() : 'Spotify Snapshot';
+    const content = typeof req.body?.content === 'string' ? req.body.content : '';
+    if (!content.trim()) {
+      return res.status(400).json({ error: 'empty_snapshot', message: 'Upload a Spotify Exportify CSV or Account Data JSON file.' });
+    }
+
+    const baseTitle = fileName.replace(/\.(csv|json)$/i, '').replace(/[_-]+/g, ' ').trim() || 'Spotify Snapshot';
+    const trimmed = content.trim();
+
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        const playlistsOut = [];
+        const rawPlaylists = Array.isArray(parsed?.playlists)
+          ? parsed.playlists
+          : Array.isArray(parsed)
+            ? [{ name: baseTitle, items: parsed }]
+            : parsed?.tracks
+              ? [{ name: parsed.name || baseTitle, items: parsed.tracks }]
+              : [];
+
+        for (const pl of rawPlaylists) {
+          const items = Array.isArray(pl?.items) ? pl.items : Array.isArray(pl?.tracks) ? pl.tracks : [];
+          const tracks = [];
+          for (let i = 0; i < items.length; i++) {
+            const raw = items[i]?.track || items[i];
+            const title = String(raw?.trackName || raw?.title || raw?.name || '').trim();
+            if (!title) continue;
+            const artist = String(
+              raw?.artistName ||
+                raw?.artist ||
+                (Array.isArray(raw?.artists) ? raw.artists.map((a) => a?.name || a).filter(Boolean).join(', ') : ''),
+            ).trim();
+            const uri = String(raw?.trackUri || raw?.uri || raw?.id || `snap-${i}`);
+            tracks.push({
+              id: uri.replace(/^spotify:track:/, ''),
+              title,
+              artist,
+              album: raw?.albumName || raw?.album?.name || (typeof raw?.album === 'string' ? raw.album : null),
+              durationMs: Number(raw?.durationMs ?? raw?.duration_ms ?? 0) || 0,
+              imageUrl: null,
+              isrc: raw?.isrc || raw?.external_ids?.isrc || null,
+              explicit: !!raw?.explicit,
+            });
+          }
+          if (tracks.length) {
+            playlistsOut.push({
+              id: `snapshot:${playlistsOut.length}`,
+              name: String(pl?.name || baseTitle),
+              tracks,
+            });
+          }
+        }
+        if (!playlistsOut.length) {
+          return res.status(400).json({ error: 'no_tracks_in_json', message: 'No recognizable Spotify tracks found in JSON file.' });
+        }
+        return res.json({ ok: true, isLiveLibrary: false, playlists: playlistsOut });
+      } catch {
+        return res.status(400).json({ error: 'invalid_json', message: 'Malformed JSON file.' });
+      }
+    }
+
+    // Exportify / CSV parser
+    const lines = trimmed.replace(/^\uFEFF/, '').split(/\r?\n/).filter((l) => l.trim());
+    if (lines.length < 2) {
+      return res.status(400).json({ error: 'empty_csv', message: 'CSV file must contain a header row and at least one track row.' });
+    }
+    const splitCsv = (line) => {
+      const cols = [];
+      let cur = '';
+      let q = false;
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (ch === '"') {
+          if (q && line[i + 1] === '"') { cur += '"'; i++; }
+          else q = !q;
+        } else if (ch === ',' && !q) {
+          cols.push(cur.trim());
+          cur = '';
+        } else {
+          cur += ch;
+        }
+      }
+      cols.push(cur.trim());
+      return cols;
+    };
+    const header = splitCsv(lines[0]).map((h) => h.toLowerCase());
+    const findCol = (...names) => header.findIndex((h) => names.some((n) => h === n || h.includes(n)));
+    const titleCol = findCol('track name', 'title', 'song');
+    const artistCol = findCol('artist name', 'artist');
+    const albumCol = findCol('album name', 'album');
+    const durCol = findCol('duration (ms)', 'duration_ms', 'duration');
+    const uriCol = findCol('track uri', 'track id', 'spotify id', 'uri');
+    const isrcCol = findCol('isrc');
+    const explicitCol = findCol('explicit');
+
+    if (titleCol < 0) {
+      return res.status(400).json({ error: 'missing_title_column', message: 'CSV must include a Track Name or Title column (e.g., Exportify CSV).' });
+    }
+    const tracks = [];
+    for (let i = 1; i < lines.length; i++) {
+      const cols = splitCsv(lines[i]);
+      const title = (cols[titleCol] || '').trim();
+      if (!title) continue;
+      const artist = artistCol >= 0 ? (cols[artistCol] || '').trim() : '';
+      const album = albumCol >= 0 ? (cols[albumCol] || '').trim() || null : null;
+      const durRaw = durCol >= 0 ? Number(cols[durCol] || 0) : 0;
+      const durationMs = Number.isFinite(durRaw) ? (durRaw > 0 && durRaw < 1200 ? durRaw * 1000 : durRaw) : 0;
+      const rawUri = uriCol >= 0 ? (cols[uriCol] || '').trim() : '';
+      const isrc = isrcCol >= 0 ? (cols[isrcCol] || '').trim() || null : null;
+      const explicit = explicitCol >= 0 ? String(cols[explicitCol] || '').toLowerCase() === 'true' : false;
+      tracks.push({
+        id: rawUri.replace(/^spotify:track:/, '') || `csv-${i}`,
+        title,
+        artist: artist.replace(/;/g, ', '),
+        album,
+        durationMs,
+        imageUrl: null,
+        isrc,
+        explicit,
+      });
+    }
+    if (!tracks.length) {
+      return res.status(400).json({ error: 'no_tracks_in_csv', message: 'No tracks could be read from that CSV file.' });
+    }
+    return res.json({
+      ok: true,
+      isLiveLibrary: false,
+      playlists: [{ id: 'snapshot:csv', name: baseTitle, tracks }],
+    });
   });
 
   router.post('/spotify/disconnect', async (req, res) => {

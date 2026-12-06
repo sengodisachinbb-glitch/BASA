@@ -302,6 +302,12 @@ describe('BASA 2.0 Unified Backend Integration Suite', () => {
       }
       if (url.startsWith('https://www.googleapis.com/youtube/v3/playlists')) {
         if (googleApiShould401) return new Response(JSON.stringify({ error: { code: 401 } }), { status: 401 });
+        if (init?.method === 'POST') {
+          return new Response(
+            JSON.stringify({ id: 'PL_CREATED_YT_1', snippet: { title: 'Created From Spotify' }, status: { privacyStatus: 'unlisted' } }),
+            { status: 201, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
         if (googleApiMode === 'api_disabled') {
           return new Response(
             JSON.stringify({ error: { code: 403, message: 'YouTube Data API v3 disabled.', errors: [{ reason: 'accessNotConfigured' }] } }),
@@ -447,6 +453,75 @@ describe('BASA 2.0 Unified Backend Integration Suite', () => {
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
+      }
+      if (url.startsWith('https://open.spotify.com/embed/playlist/')) {
+        const tracks = Array.from({ length: 100 }, (_, i) => ({
+          uri: `spotify:track:trk_${String(i).padStart(4, '0')}`,
+          title: `Embed Song ${i + 1}`,
+          subtitle: `Artist ${i + 1}`,
+          duration: 185000,
+        }));
+        const nextData = JSON.stringify({
+          props: {
+            pageProps: {
+              state: {
+                settings: { session: { accessToken: 'anon_embed_tok' } },
+                data: {
+                  entity: {
+                    name: 'Big Public Embed Mix',
+                    subtitle: 'Public Creator',
+                    totalCount: 102,
+                    coverArt: { sources: [{ url: 'https://example.com/embed-cover.jpg' }] },
+                    trackList: tracks,
+                  },
+                },
+              },
+            },
+          },
+        });
+        return new Response(`<html><script id="__NEXT_DATA__" type="application/json">${nextData}</script></html>`, {
+          status: 200,
+          headers: { 'Content-Type': 'text/html' },
+        });
+      }
+      if (url.startsWith('https://api-partner.spotify.com/pathfinder/v1/query')) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              playlistV2: {
+                content: {
+                  totalCount: 102,
+                  items: [
+                    {
+                      itemV2: {
+                        data: {
+                          uri: 'spotify:track:trk_0100',
+                          name: 'Paginated Song 101',
+                          artists: { items: [{ profile: { name: 'Artist 101' } }] },
+                          trackDuration: { totalMilliseconds: 210000 },
+                        },
+                      },
+                    },
+                    {
+                      itemV2: {
+                        data: {
+                          uri: 'spotify:track:trk_0101',
+                          name: 'Paginated Song 102',
+                          artists: { items: [{ profile: { name: 'Artist 102' } }] },
+                          trackDuration: { totalMilliseconds: 195000 },
+                        },
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === 'https://www.googleapis.com/youtube/v3/playlistItems?part=snippet' && init?.method === 'POST') {
+        return new Response(JSON.stringify({ id: 'pli_1' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
       if (url.startsWith('https://api.spotify.com/v1/playlists/sp_pl_1')) {
         return new Response(
@@ -660,6 +735,78 @@ describe('BASA 2.0 Unified Backend Integration Suite', () => {
       const spLikedTracks = await fetch(`${baseUrl}/api/integrations/spotify/playlists/liked/tracks?offset=0`, { headers: spHeaders }).then((r) => r.json());
       assert.equal(spLikedTracks.items[0].isrc, 'USRC17607839');
       assert.equal(spLikedTracks.items[0].explicit, true);
+
+      // 7. No-login Public Spotify URL/URI/22-char ID + >100 track pagination + Exportify CSV fallback
+      const pubRegional = await fetch(
+        `${baseUrl}/api/integrations/spotify/public-playlist?url=${encodeURIComponent('https://open.spotify.com/intl-ta/playlist/37i9dQZF1DXcBWIGoYBM5M?si=test123')}`,
+      ).then((r) => r.json());
+      assert.equal(pubRegional.id, '37i9dQZF1DXcBWIGoYBM5M');
+      assert.equal(pubRegional.name, 'Big Public Embed Mix');
+      assert.equal(pubRegional.tracks.length, 102, 'Should paginate past 100 embed tracks when authorized pagination responds');
+      assert.equal(pubRegional.tracks[100].title, 'Paginated Song 101');
+      assert.equal(pubRegional.truncated, false);
+
+      const pubUri = await fetch(
+        `${baseUrl}/api/integrations/spotify/public-playlist?url=${encodeURIComponent('spotify:playlist:37i9dQZF1DXcBWIGoYBM5M')}`,
+      );
+      assert.equal(pubUri.status, 200);
+
+      const snapCsv = await fetch(`${baseUrl}/api/integrations/spotify/snapshot`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fileName: 'My_Exportify.csv',
+          content: 'Track URI,Track Name,Artist Name(s),Album Name,Duration (ms),ISRC,Explicit\nspotify:track:abc,Kanne Kalaimaane,Ilaiyaraaja,Moondram Pirai,254000,INT108200012,false\n',
+        }),
+      }).then((r) => r.json());
+      assert.equal(snapCsv.ok, true);
+      assert.equal(snapCsv.isLiveLibrary, false);
+      assert.equal(snapCsv.playlists[0].tracks[0].isrc, 'INT108200012');
+
+      // 8. Incremental YouTube write permission & POST /google/playlists ordering
+      googleApiShould401 = false;
+      const readOnlyAuthResp = await fetch(`${baseUrl}/api/integrations/google/auth-url?returnTo=/spotify`).then((r) => r.json());
+      assert.doesNotMatch(readOnlyAuthResp.url, /youtube\.force-ssl/);
+
+      const writeAuthResp = await fetch(`${baseUrl}/api/integrations/google/auth-url?write=1&returnTo=/spotify`).then((r) => r.json());
+      assert.match(writeAuthResp.url, /youtube\.force-ssl/);
+      assert.match(writeAuthResp.url, /include_granted_scopes=true/);
+
+      grantedGoogleScope = 'openid profile email https://www.googleapis.com/auth/youtube.readonly';
+      const roState = new URL(readOnlyAuthResp.url).searchParams.get('state');
+      const roCb = await fetch(`${baseUrl}/api/auth/google/callback?code=ro_code&state=${encodeURIComponent(roState)}`, { redirect: 'manual' });
+      const roExCode = new URL(roCb.headers.get('location') || '', baseUrl).searchParams.get('exchange');
+      const roEx = await fetch(`${baseUrl}/api/integrations/oauth/exchange`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: roExCode }),
+      }).then((r) => r.json());
+      const deniedWrite = await fetch(`${baseUrl}/api/integrations/google/playlists`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${roEx.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'Should Fail Without Write Scope', privacy: 'private', videoIds: ['dWBf4bIX-uo'] }),
+      });
+      assert.equal(deniedWrite.status, 403);
+      assert.equal((await deniedWrite.json()).error, 'insufficient_write_permissions');
+
+      grantedGoogleScope = 'openid profile email https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/youtube.force-ssl';
+      const wState = new URL(writeAuthResp.url).searchParams.get('state');
+      const wCb = await fetch(`${baseUrl}/api/auth/google/callback?code=w_code&state=${encodeURIComponent(wState)}`, { redirect: 'manual' });
+      const wExCode = new URL(wCb.headers.get('location') || '', baseUrl).searchParams.get('exchange');
+      const wEx = await fetch(`${baseUrl}/api/integrations/oauth/exchange`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: wExCode }),
+      }).then((r) => r.json());
+      const createdYtPl = await fetch(`${baseUrl}/api/integrations/google/playlists`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${wEx.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: 'Created From Spotify', privacy: 'unlisted', videoIds: ['vidAlpha001', 'vidBeta0002'] }),
+      }).then((r) => r.json());
+      assert.equal(createdYtPl.ok, true);
+      assert.equal(createdYtPl.browseId, 'VLPL_CREATED_YT_1');
+      assert.equal(createdYtPl.insertedCount, 2);
+      assert.equal(createdYtPl.failedItems.length, 0);
     } finally {
       globalThis.fetch = origFetch;
       config.google.clientId = prevGoogleId;

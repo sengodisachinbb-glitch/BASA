@@ -1,9 +1,11 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { SiSpotify } from 'react-icons/si';
 import { Navigate, useParams } from 'react-router';
 import { PageHeader } from '@/components/PageHeader';
 import { CircleLockup, SquareLockup, VideoLockup } from '@/components/music/Lockups';
 import { EmptyState, LoadError, LoadMoreError } from '@/components/music/States';
 import { TrackList } from '@/components/music/TrackList';
+import { SpotifyImportModal } from '@/components/spotify/SpotifyImportModal';
 import { isLibrarySection, LIBRARY_SECTIONS } from '@/data/music/library';
 import { useLibrary } from '@/data/music/queries';
 import { PlainSkeleton } from '@/skeletons/PageSkeletons';
@@ -25,6 +27,7 @@ function useLoadMore(onVisible: (() => void) | null) {
 
 export default function LibraryPage() {
   const section = useParams().section ?? '';
+  const [importOpen, setImportOpen] = useState(false);
   const library = useLibrary(isLibrarySection(section) ? section : 'playlists');
   const loadMore = useLoadMore(
     library.hasNextPage && !library.isFetchingNextPage && !library.isFetchNextPageError
@@ -41,7 +44,22 @@ export default function LibraryPage() {
   const tracks = library.data.pages.flatMap((page) => page.data.tracks);
   return (
     <>
-      <PageHeader title={title} />
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <PageHeader title={title} />
+        {section === 'playlists' && (
+          <div className="mx-(--body-gutter) pt-4">
+            <button
+              type="button"
+              onClick={() => setImportOpen(true)}
+              className="inline-flex items-center gap-2 rounded-pill bg-quinary px-4 py-2 type-callout-emphasized text-primary hover:bg-quaternary"
+            >
+              <SiSpotify size={15} className="text-[#1ed760]" />
+              Import Spotify Playlist
+            </button>
+          </div>
+        )}
+      </div>
+      {importOpen && <SpotifyImportModal onClose={() => setImportOpen(false)} />}
       {!grid.length && !tracks.length && (
         <EmptyState
           title="Nothing here yet"

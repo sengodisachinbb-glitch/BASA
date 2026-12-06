@@ -3,6 +3,7 @@ import type { IntegrationsStatusResponse } from './integrations';
 import { getProviderConnectionState, providerStateLabel } from './integrations';
 import type { Track } from './music/types';
 import { ApiError } from '@/lib/apiClient';
+import { isLocalPlaylistBrowseId, LocalPlaylistStore } from '@/lib/localPlaylistStore';
 import { clearSessionToken, getSessionToken, setSessionToken } from '@/lib/runtimeUrls';
 
 const mockSearchSongs = vi.fn<(...args: [string]) => Promise<Track[]>>();
@@ -10,7 +11,18 @@ vi.mock('@/data/music/api', () => ({
   searchSongs: (q: string) => mockSearchSongs(q),
 }));
 
-const { matchToYouTube, pendingTrack } = await import('@/data/spotify/api');
+const {
+  createPlaylistWithVideoIds,
+  matchToYouTube,
+  pendingTrack,
+  resolveSpotifyTracksBulk,
+} = await import('@/data/spotify/api');
+const {
+  extractSpotifyPlaylistId,
+  isMatchMissing,
+  isMatchPending,
+  isUnresolvedSpotify,
+} = await import('@/data/spotify/match');
 
 function makeStatus(overrides: Partial<IntegrationsStatusResponse> = {}): IntegrationsStatusResponse {
   return {
@@ -181,5 +193,176 @@ describe('Spotify track formatting and TrackMatcher ISRC fallback', () => {
     expect(err.category).toBe('api_disabled');
     expect(err.reason).toBe('accessNotConfigured');
     expect(err.upstreamMessage).toContain('has not been used in project');
+  });
+});
+
+describe('BitChord Spotify URL parsing, language preference, bulk Semaphore(4), sp:/sp-miss: states & LocalPlaylistStore', () => {
+  it('extracts 22-char IDs from standard, regional, query-string, URI, and bare ID inputs', () => {
+    const valid = '37i9dQZF1DXcBWIGoYBM5M';
+    expect(extractSpotifyPlaylistId(`https://open.spotify.com/playlist/${valid}`)).toBe(valid);
+    expect(extractSpotifyPlaylistId(`https://open.spotify.com/intl-ta/playlist/${valid}?si=abc123&nd=1`)).toBe(valid);
+    expect(extractSpotifyPlaylistId(`spotify:playlist:${valid}`)).toBe(valid);
+    expect(extractSpotifyPlaylistId(valid)).toBe(valid);
+    expect(extractSpotifyPlaylistId('https://evil.example.com/playlist/37i9dQZF1DXcBWIGoYBM5M')).toBeNull();
+    expect(extractSpotifyPlaylistId('too-short')).toBeNull();
+  });
+
+  it('tracks sp: pending and sp-miss: missing states accurately', () => {
+    const spTrack = {
+      id: 'trk123456',
+      title: 'Track Name',
+      artist: 'Artist',
+      album: null,
+      durationMs: 180_000,
+      imageUrl: null,
+    };
+    const pending = pendingTrack(spTrack, 'matching');
+    expect(pending.videoId).toBe('sp:trk123456');
+    expect(isMatchPending(pending)).toBe(true);
+    expect(isMatchMissing(pending)).toBe(false);
+    expect(isUnresolvedSpotify(pending)).toBe(true);
+
+    const missing = pendingTrack(spTrack, 'missing');
+    expect(missing.videoId).toBe('sp-miss:trk123456');
+    expect(isMatchPending(missing)).toBe(false);
+    expect(isMatchMissing(missing)).toBe(true);
+    expect(isUnresolvedSpotify(missing)).toBe(true);
+  });
+
+  it('appends language preference to queries and rejects explicitly conflicting language versions', async () => {
+    mockSearchSongs.mockReset();
+    mockSearchSongs.mockResolvedValueOnce([
+      {
+        videoId: 'vidTelugu001',
+        title: 'Kanmani (Telugu Version)',
+        artists: [{ name: 'Artist A', id: null }],
+        album: null,
+        durationSec: 210,
+        explicit: false,
+        thumbnail: null,
+        index: null,
+        plays: null,
+      },
+      {
+        videoId: 'vidTamil0002',
+        title: 'Kanmani',
+        artists: [{ name: 'Artist A', id: null }],
+        album: null,
+        durationSec: 210,
+        explicit: false,
+        thumbnail: null,
+        index: null,
+        plays: null,
+      },
+    ]);
+
+    const res = await matchToYouTube(
+      {
+        id: 'sp-lang-1',
+        title: 'Kanmani',
+        artist: 'Artist A',
+        album: null,
+        durationMs: 210_000,
+        imageUrl: null,
+      },
+      { language: 'Tamil', bypassCache: true },
+    );
+
+    expect(mockSearchSongs).toHaveBeenCalledWith('Kanmani Artist A Tamil');
+    expect(res?.videoId).toBe('vidTamil0002');
+  });
+
+  it('resolves bulk tracks with bounded Semaphore(4) concurrency while preserving original order', async () => {
+    let active = 0;
+    let peakActive = 0;
+    mockSearchSongs.mockReset();
+    mockSearchSongs.mockImplementation(async (q: string) => {
+      active++;
+      peakActive = Math.max(peakActive, active);
+      await new Promise((r) => setTimeout(r, q.includes('Track 1') ? 25 : 5));
+      active--;
+      if (q.includes('Track 3')) return [];
+      const num = /Track (\d+)/.exec(q)?.[1] ?? '0';
+      return [
+        {
+          videoId: `ytTrack0000${num}`.slice(0, 11),
+          title: `Track ${num}`,
+          artists: [{ name: 'Artist', id: null }],
+          album: null,
+          durationSec: 200,
+          explicit: false,
+          thumbnail: null,
+          index: null,
+          plays: null,
+        },
+      ];
+    });
+
+    const inputs = Array.from({ length: 8 }, (_, i) => ({
+      id: `sp-${i + 1}`,
+      title: `Track ${i + 1}`,
+      artist: 'Artist',
+      album: null,
+      durationMs: 200_000,
+      imageUrl: null,
+    }));
+
+    const result = await resolveSpotifyTracksBulk(inputs, { language: 'Automatic', concurrency: 4 });
+    expect(peakActive).toBeLessThanOrEqual(4);
+    expect(peakActive).toBeGreaterThanOrEqual(2);
+    expect(result.resolved.map((t) => t.title)).toEqual([
+      'Track 1',
+      'Track 2',
+      'Track 4',
+      'Track 5',
+      'Track 6',
+      'Track 7',
+      'Track 8',
+    ]);
+    expect(result.unmatched.map((u) => u.title)).toEqual(['Track 3']);
+  });
+
+  it('persists playlists locally via LocalPlaylistStore with local:playlist:sp_local_ IDs without losing tracks on fallback', async () => {
+    const saved = await createPlaylistWithVideoIds({
+      title: 'My Fallback Mix',
+      preferYouTube: false,
+      tracks: [
+        {
+          videoId: 'dWBf4bIX-uo',
+          title: 'ANNA NAGAR FIGURES',
+          artists: [{ name: 'RustBucket', id: null }],
+          album: null,
+          durationSec: 240,
+          explicit: false,
+          thumbnail: null,
+          index: null,
+          plays: null,
+        },
+        {
+          videoId: 'sp-miss:skip-me',
+          title: 'Unmatched Placeholder',
+          artists: [],
+          album: null,
+          durationSec: null,
+          explicit: false,
+          thumbnail: null,
+          index: null,
+          plays: null,
+        },
+      ],
+    });
+    expect(saved.savedLocally).toBe(true);
+    expect(saved.browseId.startsWith('local:playlist:sp_local_')).toBe(true);
+    expect(isLocalPlaylistBrowseId(saved.browseId)).toBe(true);
+
+    const loaded = await LocalPlaylistStore.getPlaylist(saved.browseId);
+    expect(loaded?.title).toBe('My Fallback Mix');
+    expect(loaded?.tracks).toHaveLength(1);
+    expect(loaded?.tracks[0]?.videoId).toBe('dWBf4bIX-uo');
+
+    await LocalPlaylistStore.renamePlaylist(saved.browseId, 'Renamed Mix');
+    expect((await LocalPlaylistStore.getPlaylist(saved.browseId))?.title).toBe('Renamed Mix');
+    await LocalPlaylistStore.deletePlaylist(saved.browseId);
+    expect(await LocalPlaylistStore.getPlaylist(saved.browseId)).toBeNull();
   });
 });

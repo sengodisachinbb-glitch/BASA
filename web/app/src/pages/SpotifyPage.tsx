@@ -1,9 +1,10 @@
-import { useMutation } from '@tanstack/react-query';
-import { CheckSquare, ExternalLink, Link2, ListPlus, RefreshCw, Square } from 'lucide-react';
-import { useState } from 'react';
+import { CheckSquare, ExternalLink, RefreshCw, Square, Upload } from 'lucide-react';
+import { useRef, useState } from 'react';
 import { SiSpotify } from 'react-icons/si';
 import { useNavigate, useSearchParams } from 'react-router';
+import type { SpotifyTrack } from '@basa/shared/bridge';
 import { PageHeader } from '@/components/PageHeader';
+import { SpotifyImportPanel } from '@/components/spotify/SpotifyImportModal';
 import { EmptyState, LoadError, stateStyles } from '@/components/music/States';
 import {
   disconnectIntegration,
@@ -15,11 +16,15 @@ import {
   useIntegrationsStatus,
 } from '@/data/integrations';
 import type { Track } from '@/data/music/types';
-import { fetchSpotifyTracks, LIKED_ID, matchToYouTube } from '@/data/spotify/api';
+import {
+  fetchSpotifyTracks,
+  LIKED_ID,
+  parseSpotifySnapshotFile,
+  resolveSpotifyTracksBulk,
+} from '@/data/spotify/api';
 import { useSpotifyPlaylists } from '@/data/spotify/queries';
 import { useExtension } from '@/extension/useExtension';
 import { openSpotifySignIn, useRefreshSpotifyAuth, useSetSpotifyConnected, useSpotifyAuth, useSpotifySignedIn } from '@/extension/useSpotifyAuth';
-import { apiFetch } from '@/lib/apiClient';
 import { PlainSkeleton } from '@/skeletons/PageSkeletons';
 import { settingsUi } from './settingsStyles';
 
@@ -40,9 +45,8 @@ export default function SpotifyPage() {
   const connect = useSetSpotifyConnected();
   const retry = useRefreshSpotifyAuth();
   const integrations = useIntegrationsStatus();
+  const snapshotRef = useRef<HTMLInputElement>(null);
 
-  const [publicUrl, setPublicUrl] = useState('');
-  const [importStatus, setImportStatus] = useState<string | null>(null);
   const [connecting, setConnecting] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -50,56 +54,13 @@ export default function SpotifyPage() {
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [syncSummary, setSyncSummary] = useState<SyncSummary | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const [snapshotDraft, setSnapshotDraft] = useState<{ title: string; tracks: SpotifyTrack[]; isSnapshot: true } | null>(null);
+  const [snapshotMsg, setSnapshotMsg] = useState<string | null>(null);
 
   const spotifyState = getProviderConnectionState(integrations.data, integrations.isLoading, 'spotify');
   const spotifyAccount = integrations.data?.accounts?.spotify ?? null;
   const oauthParam = searchParams.get('oauth');
   const oauthDetail = searchParams.get('detail');
-
-  const importPublic = useMutation({
-    mutationFn: async () => {
-      setImportStatus('Fetching Spotify playlist metadata…');
-      const data = await apiFetch<{
-        id: string;
-        name: string;
-        imageUrl: string | null;
-        tracks: { id: string; title: string; artist: string; album: string | null; durationMs: number; imageUrl: string | null; explicit?: boolean }[];
-      }>(`/api/integrations/spotify/public-playlist?url=${encodeURIComponent(publicUrl.trim())}`);
-
-      const slice = data.tracks.slice(0, 100);
-      setImportStatus(`Matching ${slice.length} tracks for playback in BASA…`);
-      const matched: Track[] = [];
-      const unmatchedNames: string[] = [];
-      for (const spTrack of slice) {
-        const ytTrack = await matchToYouTube(spTrack).catch(() => null);
-        if (ytTrack) matched.push(ytTrack);
-        else unmatchedNames.push(`${spTrack.title} — ${spTrack.artist}`);
-        setImportStatus(`Matched ${matched.length} of ${slice.length} tracks…`);
-      }
-      if (!matched.length) throw new Error('No tracks from this Spotify playlist could be matched for playback.');
-      const res = await syncPlaylistToLibrary({
-        title: data.name,
-        description: 'Imported from Spotify into BASA',
-        artworkUrl: data.imageUrl,
-        sourceType: 'spotify',
-        externalId: `public:${data.id}`,
-        tracks: matched,
-      });
-      return { playlistId: res.playlist.id, matched: matched.length, unmatchedNames };
-    },
-    onSuccess: ({ playlistId, matched, unmatchedNames }) => {
-      setImportStatus(
-        unmatchedNames.length
-          ? `Imported ${matched} tracks (${unmatchedNames.length} unavailable could not be matched).`
-          : `Imported ${matched} tracks.`,
-      );
-      setPublicUrl('');
-      void navigate(`/playlist/${encodeURIComponent(playlistId)}`);
-    },
-    onError: (err) => {
-      setImportStatus(err instanceof Error ? err.message : String(err));
-    },
-  });
 
   async function handleConnect() {
     setSyncError(null);
@@ -134,11 +95,8 @@ export default function SpotifyPage() {
   }
 
   function toggleAll() {
-    if (selectedIds.length === items.length) {
-      setSelectedIds([]);
-    } else {
-      setSelectedIds(items.map((p) => p.id));
-    }
+    if (selectedIds.length === items.length) setSelectedIds([]);
+    else setSelectedIds(items.map((p) => p.id));
   }
 
   async function syncSelectedPlaylists(targets: typeof items) {
@@ -158,42 +116,32 @@ export default function SpotifyPage() {
           setSyncMessage(`Reading ${pl.name}: ${soFar.length}${total ? ` of ${total}` : ''} tracks…`);
         });
 
-        const matched: Track[] = [];
-        for (let i = 0; i < spTracks.length; i += 6) {
-          const batch = spTracks.slice(i, i + 6);
-          const resolved = await Promise.all(
-            batch.map(async (t) => ({
-              source: t,
-              match: await matchToYouTube(t).catch(() => null),
-            })),
-          );
-          for (const entry of resolved) {
-            if (entry.match) {
-              matched.push(entry.match);
-            } else {
-              totalUnmatched++;
-              if (unmatchedNames.length < 15) {
-                unmatchedNames.push(`${entry.source.title} — ${entry.source.artist}`);
-              }
-            }
-          }
-          setSyncMessage(`Matching ${pl.name}: ${matched.length} matched of ${Math.min(i + batch.length, spTracks.length)}/${spTracks.length}…`);
+        const { resolved, unmatched } = await resolveSpotifyTracksBulk(spTracks, {
+          concurrency: 4,
+          onProgress: (done, total) => {
+            setSyncMessage(`Matching ${pl.name}: ${done} of ${total}…`);
+          },
+        });
+
+        totalUnmatched += unmatched.length;
+        for (const miss of unmatched) {
+          if (unmatchedNames.length < 15) unmatchedNames.push(`${miss.title} — ${miss.artist}`);
         }
 
-        if (matched.length > 0) {
+        if (resolved.length > 0) {
           if (pl.id === LIKED_ID) {
-            await syncLikedTracksToLibrary(matched);
+            await syncLikedTracksToLibrary(resolved);
           }
           await syncPlaylistToLibrary({
             title: pl.name,
             description: pl.description || `Imported from Spotify (${pl.owner ?? 'Spotify'})`,
-            artworkUrl: pl.imageUrl || matched[0]?.thumbnail || null,
+            artworkUrl: pl.imageUrl || resolved[0]?.thumbnail || null,
             sourceType: 'spotify',
             externalId: pl.id,
-            tracks: matched,
+            tracks: resolved,
           });
         }
-        totalMatched += matched.length;
+        totalMatched += resolved.length;
       }
 
       setSyncSummary({
@@ -213,6 +161,22 @@ export default function SpotifyPage() {
     }
   }
 
+  async function handleSnapshotUpload(file: File) {
+    setSnapshotMsg(null);
+    try {
+      const text = await file.text();
+      const parsed = await parseSpotifySnapshotFile(file.name, text);
+      const first = parsed.playlists[0];
+      if (!first) return;
+      setSnapshotDraft({ title: first.name, tracks: first.tracks, isSnapshot: true });
+      setSnapshotMsg(
+        `Loaded static snapshot "${first.name}" (${first.tracks.length} tracks from ${file.name}). Note: this is a local snapshot file, not a live authenticated Spotify library.`,
+      );
+    } catch (err) {
+      setSnapshotMsg(err instanceof Error ? err.message : 'Unable to parse Spotify CSV/JSON file.');
+    }
+  }
+
   return (
     <div className={settingsUi.centered}>
       <PageHeader title="Spotify" />
@@ -224,11 +188,20 @@ export default function SpotifyPage() {
         )}
         {oauthParam === 'spotify_connected' && (
           <div className="mb-4 rounded-[10px] border border-emerald-500/35 bg-emerald-500/10 px-4 py-3 type-callout text-emerald-300">
-            Spotify connected. Select playlists or Liked Songs below to import them into your BASA library.
+            Spotify connected. Select Liked Songs or playlists below, or import any public link directly.
           </div>
         )}
 
-        <h2 className={settingsUi.sectionHeader}>Spotify Account</h2>
+        <h2 className={settingsUi.sectionHeader}>Import Public Spotify Playlist (No Login Required)</h2>
+        <section className={`${settingsUi.group} p-4`}>
+          <SpotifyImportPanel
+            key={snapshotDraft ? snapshotDraft.title : 'link-mode'}
+            initialTracks={snapshotDraft}
+            onDismiss={snapshotDraft ? () => setSnapshotDraft(null) : undefined}
+          />
+        </section>
+
+        <h2 className={settingsUi.sectionHeader}>Live Spotify Library (Optional Account Sync)</h2>
         <section className={settingsUi.group}>
           <div className={settingsUi.integration}>
             <span className={settingsUi.integrationIcon} style={{ backgroundColor: '#1ed760' }}>
@@ -254,13 +227,13 @@ export default function SpotifyPage() {
               </div>
               <div className="mt-0.5 type-callout text-secondary">
                 {spotifyState === 'configuration_required' &&
-                  'Backend is missing SPOTIFY_CLIENT_ID. Set it on the server for OAuth 2.0, or import any public playlist link below.'}
+                  'Server SPOTIFY_CLIENT_ID is unset — public playlist links and Exportify CSV/JSON snapshots work cleanly without it.'}
                 {spotifyState === 'not_connected' &&
-                  'Connect via Spotify OAuth 2.0 (PKCE) to browse private playlists, Liked Songs, and import them into BASA without any extension.'}
+                  'Optional Spotify OAuth 2.0 (PKCE) for Liked Songs and private playlists without any companion extension.'}
                 {spotifyState === 'reconnect_required' &&
-                  (spotifyAccount?.lastError || 'Spotify authorization expired or was revoked. Reconnect to sync your playlists.')}
+                  (spotifyAccount?.lastError || 'Spotify authorization expired or was revoked. Reconnect to resume live sync.')}
                 {spotifyState === 'connected' &&
-                  'Read-only access to Saved Tracks (Liked Songs) and public/private/collaborative playlists.'}
+                  'Connected live to Saved Tracks (Liked Songs) and public/private/collaborative playlists.'}
                 {spotifyState === 'checking' && 'Checking Spotify OAuth connection status…'}
               </div>
             </div>
@@ -301,9 +274,6 @@ export default function SpotifyPage() {
             </div>
           </div>
         </section>
-        <p className={settingsUi.footer}>
-          Spotify integration imports playlists, Liked Songs, artwork, and metadata, then matches tracks by title, artist, album, duration, and ISRC to playable BASA streams. Spotify does not allow third-party apps to stream lossless Spotify audio.
-        </p>
 
         {extension.state === 'present' && auth.state === 'ready' && !auth.auth.signedIn && spotifyState !== 'connected' && (
           <section className={`${settingsUi.group} mt-3`}>
@@ -330,41 +300,39 @@ export default function SpotifyPage() {
           </section>
         )}
 
-        <h2 className={settingsUi.sectionHeader}>Import Any Public Spotify Playlist</h2>
+        <h2 className={settingsUi.sectionHeader}>Snapshot File Fallback (Subscription-Free)</h2>
         <section className={settingsUi.group}>
-          <form
-            className={settingsUi.controlRow}
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (publicUrl.trim()) importPublic.mutate();
-            }}
-          >
-            <span className="inline-flex min-w-0 flex-1 items-center gap-2">
-              <Link2 size={16} className="flex-none text-secondary" />
-              <input
-                value={publicUrl}
-                onChange={(e) => setPublicUrl(e.currentTarget.value)}
-                placeholder="https://open.spotify.com/playlist/..."
-                className="min-w-0 flex-1 rounded-[8px] border-0 bg-quaternary px-2.5 py-[5px] type-body text-primary outline-none"
-              />
+          <div className={settingsUi.row}>
+            <span className={settingsUi.rowText}>
+              <span>Import Exportify CSV or Spotify Data JSON</span>
+              <span className={settingsUi.rowDetail}>
+                Static file import for private or &gt;100-track playlists when Spotify OAuth is not configured.
+              </span>
             </span>
-            <button
-              type="submit"
-              disabled={!publicUrl.trim() || importPublic.isPending}
-              className="inline-flex flex-none items-center gap-1.5 rounded-pill bg-key-bg px-3.5 py-1.5 type-callout-emphasized text-white disabled:opacity-45"
-            >
-              <ListPlus size={14} />
-              {importPublic.isPending ? 'Importing…' : 'Import'}
+            <input
+              ref={snapshotRef}
+              type="file"
+              accept=".csv,.json,text/csv,application/json"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.currentTarget.files?.[0];
+                if (file) void handleSnapshotUpload(file);
+                e.currentTarget.value = '';
+              }}
+            />
+            <button type="button" className={settingsUi.inlineButton} onClick={() => snapshotRef.current?.click()}>
+              <Upload size={12} className="mr-1 inline" />
+              Upload CSV / JSON
             </button>
-          </form>
+          </div>
         </section>
-        {importStatus && <p className={settingsUi.footer}>{importStatus}</p>}
+        {snapshotMsg && <p className={settingsUi.footer}>{snapshotMsg}</p>}
 
         {signedIn && (
           <>
             <div className="mx-4 mt-7 mb-2 flex flex-wrap items-center justify-between gap-2">
               <h2 className="type-subhead-emphasized uppercase text-secondary">
-                Your Spotify Library ({items.length})
+                Live Spotify Library ({items.length})
               </h2>
               {items.length > 0 && (
                 <div className="flex items-center gap-2">
@@ -450,7 +418,7 @@ export default function SpotifyPage() {
                         <button
                           type="button"
                           className={settingsUi.inlineButton}
-                          title="Inspect & Play"
+                          title="Open progressive playlist view"
                           onClick={() => void navigate(`/spotify/playlist/${encodeURIComponent(pl.id)}`)}
                         >
                           <ExternalLink size={12} />

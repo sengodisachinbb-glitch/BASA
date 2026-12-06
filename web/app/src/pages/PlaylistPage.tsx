@@ -8,6 +8,7 @@ import { TrackList } from '@/components/music/TrackList';
 import { usePlaylist, useYouTubeReady } from '@/data/music/queries';
 import { apiFetch } from '@/lib/apiClient';
 import { useArtworkColor } from '@/lib/artworkColor';
+import { isLocalPlaylistBrowseId, LocalPlaylistStore } from '@/lib/localPlaylistStore';
 import { queryClient } from '@/lib/queryClient';
 import { usePageTint } from '@/lib/usePageTint';
 import { useAppSettings, type DetailSortMode } from '@/state/appSettings';
@@ -18,7 +19,9 @@ import { detailFooter } from './pageStyles';
 export default function PlaylistPage() {
   const id = decodeURIComponent(useParams().id ?? '');
   const navigate = useNavigate();
-  const isLocalPlaylist = id.startsWith('pl-');
+  const isSqlPlaylist = id.startsWith('pl-');
+  const isIdbPlaylist = isLocalPlaylistBrowseId(id);
+  const isLocalPlaylist = isSqlPlaylist || isIdbPlaylist;
   const { missing } = useYouTubeReady();
   const playlist = usePlaylist(id);
   const header = playlist.data?.pages[0]?.header ?? null;
@@ -62,19 +65,23 @@ export default function PlaylistPage() {
   async function saveRename(e: React.FormEvent) {
     e.preventDefault();
     if (!editTitle.trim()) return;
-    await apiFetch(`/api/library/playlists/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ title: editTitle.trim(), description: editDesc.trim() }),
-    });
+    if (isIdbPlaylist) {
+      await LocalPlaylistStore.renamePlaylist(id, editTitle.trim(), editDesc.trim());
+    } else {
+      await apiFetch(`/api/library/playlists/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ title: editTitle.trim(), description: editDesc.trim() }),
+      });
+    }
     setEditing(false);
     await playlist.refetch();
-    void queryClient.invalidateQueries({ queryKey: ['library', 'playlists'] });
+    void queryClient.invalidateQueries({ queryKey: ['music', 'library'] });
   }
 
   async function togglePin() {
     const nextPinned = isPinned ? pinnedPlaylists.filter((p) => p !== id) : [...pinnedPlaylists, id];
     patchSettings({ pinnedPlaylists: nextPinned });
-    if (isLocalPlaylist) {
+    if (isSqlPlaylist) {
       await apiFetch(`/api/library/playlists/${encodeURIComponent(id)}`, {
         method: 'PATCH',
         body: JSON.stringify({ isPinned: !isPinned }),
@@ -85,26 +92,41 @@ export default function PlaylistPage() {
   async function moveTrack(idx: number, dir: -1 | 1) {
     const target = idx + dir;
     if (target < 0 || target >= rawTracks.length) return;
-    const ids = rawTracks.map((t) => t.videoId);
-    const [moved] = ids.splice(idx, 1);
-    ids.splice(target, 0, moved!);
-    await apiFetch(`/api/library/playlists/${encodeURIComponent(id)}/reorder`, {
-      method: 'PUT',
-      body: JSON.stringify({ orderedVideoIds: ids }),
-    });
+    if (isIdbPlaylist) {
+      const next = [...rawTracks];
+      const [moved] = next.splice(idx, 1);
+      next.splice(target, 0, moved!);
+      await LocalPlaylistStore.updateTracks(id, next);
+    } else {
+      const ids = rawTracks.map((t) => t.videoId);
+      const [moved] = ids.splice(idx, 1);
+      ids.splice(target, 0, moved!);
+      await apiFetch(`/api/library/playlists/${encodeURIComponent(id)}/reorder`, {
+        method: 'PUT',
+        body: JSON.stringify({ orderedVideoIds: ids }),
+      });
+    }
     await playlist.refetch();
   }
 
   async function removeTrack(videoId: string) {
-    await apiFetch(`/api/library/playlists/${encodeURIComponent(id)}/tracks/${encodeURIComponent(videoId)}`, {
-      method: 'DELETE',
-    });
+    if (isIdbPlaylist) {
+      await LocalPlaylistStore.updateTracks(id, rawTracks.filter((t) => t.videoId !== videoId));
+    } else {
+      await apiFetch(`/api/library/playlists/${encodeURIComponent(id)}/tracks/${encodeURIComponent(videoId)}`, {
+        method: 'DELETE',
+      });
+    }
     await playlist.refetch();
   }
 
   async function deletePlaylist() {
-    await apiFetch(`/api/library/playlists/${encodeURIComponent(id)}`, { method: 'DELETE' });
-    void queryClient.invalidateQueries({ queryKey: ['library', 'playlists'] });
+    if (isIdbPlaylist) {
+      await LocalPlaylistStore.deletePlaylist(id);
+    } else {
+      await apiFetch(`/api/library/playlists/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    }
+    void queryClient.invalidateQueries({ queryKey: ['music', 'library'] });
     navigate('/library/playlists');
   }
 

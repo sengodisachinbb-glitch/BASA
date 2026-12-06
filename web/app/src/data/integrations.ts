@@ -98,11 +98,55 @@ export function invalidateIntegrationQueries(): Promise<void[]> {
   ]);
 }
 
-export async function startOAuthConnection(provider: OAuthProvider, returnTo: string): Promise<void> {
-  const { url } = await apiFetch<{ url: string }>(
-    `/api/integrations/${provider}/auth-url?returnTo=${encodeURIComponent(returnTo)}`,
-  );
+export async function startOAuthConnection(provider: OAuthProvider, returnTo: string, options?: { write?: boolean }): Promise<void> {
+  const params = new URLSearchParams({ returnTo });
+  if (provider === 'google' && options?.write) params.set('write', '1');
+  const { url } = await apiFetch<{ url: string }>(`/api/integrations/${provider}/auth-url?${params.toString()}`);
   window.location.assign(url);
+}
+
+export function hasGoogleWritePermission(status: IntegrationsStatusResponse | undefined): boolean {
+  const google = status?.accounts?.google;
+  if (!google?.connected || google.needsReconnect) return false;
+  if (google.metadata?.hasYoutubeWriteScope === true) return true;
+  const scope = String(google.scope || '');
+  return (
+    scope.includes('https://www.googleapis.com/auth/youtube.force-ssl') ||
+    scope.split(/[\s,]+/).includes('https://www.googleapis.com/auth/youtube')
+  );
+}
+
+export interface RemoteYouTubePlaylistResult {
+  ok: boolean;
+  playlistId: string;
+  browseId: string;
+  title: string;
+  privacyStatus: string;
+  totalRequested: number;
+  insertedCount: number;
+  failedItems: { index: number; videoId: string; reason: string; message: string }[];
+}
+
+export async function createRemoteYouTubePlaylist({
+  title,
+  description,
+  privacy,
+  videoIds,
+}: {
+  title: string;
+  description?: string;
+  privacy: 'public' | 'unlisted' | 'private';
+  videoIds: string[];
+}): Promise<RemoteYouTubePlaylistResult> {
+  const result = await apiFetch<RemoteYouTubePlaylistResult>('/api/integrations/google/playlists', {
+    method: 'POST',
+    body: JSON.stringify({ title, description, privacy, videoIds }),
+  });
+  await Promise.all([
+    queryClient.invalidateQueries({ queryKey: ['music', 'library'] }),
+    queryClient.invalidateQueries({ queryKey: ['google', 'library'] }),
+  ]);
+  return result;
 }
 
 export async function exchangeOAuthCode(code: string): Promise<{ ok: boolean; provider?: string; token?: string }> {

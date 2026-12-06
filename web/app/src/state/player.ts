@@ -290,9 +290,12 @@ export const usePlayer = create<PlayerState>()((set, get) => ({
   deck: 0,
 
   playTracks(tracks, startIndex, source) {
-    if (!tracks.length) return;
+    const playable = tracks.filter((t) => t.videoId && !t.videoId.startsWith('sp:') && !t.videoId.startsWith('sp-miss:') && !t.unavailable);
+    if (!playable.length) return;
+    const requested = tracks[startIndex];
+    const mappedIndex = requested ? Math.max(0, playable.findIndex((t) => t.videoId === requested.videoId)) : 0;
     const { queue, index, shuffle } = get();
-    const built = buildContextQueue(queue, index, tracks, startIndex, source);
+    const built = buildContextQueue(queue, index, playable, mappedIndex, source);
     if (shuffle) {
       canonical = positions(built.timeline);
       set({ queue: shuffledStartingOrder(built.timeline, built.startIndex) });
@@ -306,6 +309,7 @@ export const usePlayer = create<PlayerState>()((set, get) => ({
   },
 
   playTrack(track, source) {
+    if (!track.videoId || track.videoId.startsWith('sp:') || track.videoId.startsWith('sp-miss:') || track.unavailable) return;
     const { queue, index } = get();
     canonical = null;
     set({ queue: buildOneOffQueue(queue, index, track, source) });
@@ -486,9 +490,10 @@ function positions(queue: readonly QueueEntry[]): Map<string, number> {
 }
 
 function insertUser(tracks: Track[], source: QueueSource | null, isNext: boolean) {
-  if (!tracks.length) return;
+  const playable = tracks.filter((t) => t.videoId && !t.videoId.startsWith('sp:') && !t.videoId.startsWith('sp-miss:') && !t.unavailable);
+  if (!playable.length) return;
   const { queue, index } = usePlayer.getState();
-  const entries = tracks.map((t) => asEntry(t, 'user', source));
+  const entries = playable.map((t) => asEntry(t, 'user', source));
   if (index < 0) {
     usePlayer.setState({ queue: entries });
     void startAt(0);

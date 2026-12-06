@@ -26,8 +26,13 @@ export function albumHref(id: string | null): string | null {
   return id ? `/album/${encodeURIComponent(id)}` : null;
 }
 
-/** See All and mood/genre pages. Playlists open as playlists. */
+/** See All and mood/genre pages. Playlists, Spotify, and Local Playlists open directly. */
 export function browseHref(link: BrowseLink): string {
+  if (link.browseId === 'app:spotify') return '/spotify';
+  if (link.browseId.startsWith('spotify:playlist:')) {
+    return `/spotify/playlist/${encodeURIComponent(link.browseId.slice('spotify:playlist:'.length))}`;
+  }
+  if (link.browseId.startsWith('local:playlist:')) return `/playlist/${encodeURIComponent(link.browseId)}`;
   if (link.browseId.startsWith('VL')) return `/playlist/${encodeURIComponent(link.browseId)}`;
   if (link.browseId.startsWith('MPREb_')) return `/album/${encodeURIComponent(link.browseId)}`;
   if (link.browseId.startsWith('UC')) return `/artist/${encodeURIComponent(link.browseId)}`;

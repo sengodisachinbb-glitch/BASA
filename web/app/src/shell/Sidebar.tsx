@@ -15,6 +15,7 @@ import {
   Sun,
 } from 'lucide-react';
 import { useState } from 'react';
+import { SiSpotify } from 'react-icons/si';
 import { useNavigate } from 'react-router';
 import { PrefetchLink, PrefetchNavLink } from '@/components/PrefetchLink';
 import { LogoMark } from '@/components/icons/LogoMark';
@@ -71,6 +72,7 @@ const EXTRA_LIBRARY: NavItem[] = [
   { to: '/local', label: 'Local Music', Icon: ({ size = 20, className }) => <span className={className}><FolderOpen size={size - 5} strokeWidth={1.9} /></span> },
   { to: '/offline', label: 'Offline & Cache', Icon: ({ size = 20, className }) => <span className={className}><HardDrive size={size - 5} strokeWidth={1.9} /></span> },
   { to: '/history', label: 'History', Icon: ({ size = 20, className }) => <span className={className}><Clock size={size - 5} strokeWidth={1.9} /></span> },
+  { to: '/spotify', label: 'Spotify', Icon: ({ size = 20, className }) => <span className={className}><SiSpotify size={size - 5} /></span> },
 ];
 
 const item =
