@@ -2,7 +2,7 @@ import { create } from 'zustand';
 
 export interface NerdStatsState {
   activeSource: 'youtube' | 'local' | 'addon' | 'jiosaavn' | 'webdav' | 'unknown';
-  transportMode: 'backend-stream' | 'extension-sabr' | 'direct-local' | 'dash' | 'idle';
+  transportMode: 'backend-stream' | 'extension-sabr' | 'direct-local' | 'dash' | 'youtube-iframe' | 'idle';
   client: string;
   container: string;
   codec: string;

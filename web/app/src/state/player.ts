@@ -181,9 +181,11 @@ let decks: Deck[] | null = null;
 let decksPromise: Promise<Deck[]> | null = null;
 let active = 0;
 
-/** The audio element in front, if playback has started at least once. */
+/** The active audio control surface (native `<audio>` or IFrame fallback), if playback has started. */
 export function getAudio(): HTMLAudioElement | null {
-  return decks?.[active]?.audio ?? null;
+  const deck = decks?.[active];
+  if (!deck) return null;
+  return deck.engine.mediaControl() as unknown as HTMLAudioElement;
 }
 
 function getDecks(): Promise<Deck[]> {
@@ -231,7 +233,11 @@ function getDecks(): Promise<Deck[]> {
 
 function applyVolumes() {
   const { volume, muted } = usePlayer.getState();
-  for (const deck of decks ?? []) deck.audio.volume = muted ? 0 : Math.min(1, Math.max(0, volume * deck.gain));
+  for (const deck of decks ?? []) {
+    const targetVol = muted ? 0 : Math.min(1, Math.max(0, volume * deck.gain));
+    deck.audio.volume = targetVol;
+    deck.engine.iframeControl().volume = targetVol;
+  }
 }
 
 function extensionReady(): boolean {
@@ -700,8 +706,9 @@ function computeNextTransitionPlan(front: Deck, plan: NextPlan & { kind: 'index'
   const settings = useAppSettings.getState();
   const currentEntry = state.queue[state.index]?.track ?? null;
   const nextEntry = plan.queue[plan.index]?.track ?? null;
-  const outDur = Number.isFinite(front.audio.duration) && front.audio.duration > 0
-    ? front.audio.duration
+  const outMedia = front.engine.mediaControl();
+  const outDur = Number.isFinite(outMedia.duration) && outMedia.duration > 0
+    ? outMedia.duration
     : (state.nowPlaying?.durationSec || currentEntry?.durationSec || 0);
   return planTransition({
     outgoing: currentEntry,
@@ -749,18 +756,19 @@ async function consumePrearmed(): Promise<boolean> {
   }
   active = 1 - active;
   to.gain = 1;
+  const toMedia = to.engine.mediaControl();
   const speed = Math.max(0.5, Math.min(2.0, useAppSettings.getState().playbackSpeed || 1));
-  to.audio.defaultPlaybackRate = speed;
-  to.audio.playbackRate = speed;
+  toMedia.defaultPlaybackRate = speed;
+  toMedia.playbackRate = speed;
   applyVolumes();
-  await to.audio.play().catch(() => {});
+  await toMedia.play().catch(() => {});
   void from.engine.stop().catch(() => {});
   usePlayer.setState((s) => ({ queue: armed.plan.queue, index: armed.plan.index, deck: s.deck + 1, status: 'playing' }));
   applyTrack({
     videoId: entry.track.videoId,
     title: entry.track.title,
     author: artistNames(entry.track),
-    durationSec: Number.isFinite(to.audio.duration) && to.audio.duration > 0 ? to.audio.duration : (entry.track.durationSec ?? 0),
+    durationSec: Number.isFinite(toMedia.duration) && toMedia.duration > 0 ? toMedia.duration : (entry.track.durationSec ?? 0),
     thumbnails: entry.track.thumbnail ? [{ url: entry.track.thumbnail, width: 512, height: 512 }] : [],
     client: 'VISIONOS',
     format: usePlayer.getState().nowPlaying?.streamInfo ?? 'Gapless',
@@ -776,7 +784,8 @@ function maybeCrossfade() {
   if (!decks || fade || state.status !== 'playing') return;
   if (useSleepTimer.getState().mode === 'afterTrack') return;
   const front = decks[active]!;
-  const remaining = front.audio.duration - front.audio.currentTime;
+  const frontMedia = front.engine.mediaControl();
+  const remaining = frontMedia.duration - frontMedia.currentTime;
   if (!Number.isFinite(remaining) || remaining <= 0) return;
 
   const plan = planNext(true);
@@ -833,7 +842,9 @@ function maybeCrossfade() {
       applyTrack(track, entry.track);
       afterTrackStarted();
 
-      const length = Math.max(0.5, Math.min(from.audio.duration - from.audio.currentTime, targetFadeSec)) * 1000;
+      const fromMedia = from.engine.mediaControl();
+      const toMedia = to.engine.mediaControl();
+      const length = Math.max(0.5, Math.min(fromMedia.duration - fromMedia.currentTime, targetFadeSec)) * 1000;
       const started = performance.now();
       const baseSpeed = Math.max(0.5, Math.min(2.0, useAppSettings.getState().playbackSpeed || 1));
       const step = () => {
@@ -859,15 +870,15 @@ function maybeCrossfade() {
         });
         if (tPlan.style === 'DJ_BLEND' && tPlan.playbackRateRatio !== 1) {
           const blendRate = baseSpeed * (tPlan.playbackRateRatio + (1 - tPlan.playbackRateRatio) * t);
-          to.audio.playbackRate = Math.max(0.5, Math.min(2.0, blendRate));
+          toMedia.playbackRate = Math.max(0.5, Math.min(2.0, blendRate));
         }
 
-        if (t < 1 && !from.audio.ended) fade.frame = window.setTimeout(step, FADE_STEP_MS);
+        if (t < 1 && !fromMedia.ended) fade.frame = window.setTimeout(step, FADE_STEP_MS);
         else {
           fade = null;
           to.gain = 1;
           from.gain = 1;
-          to.audio.playbackRate = baseSpeed;
+          toMedia.playbackRate = baseSpeed;
           resetDspDecks();
           void from.engine.stop().catch(() => {});
           applyVolumes();
@@ -913,9 +924,13 @@ function followVideo() {
 }
 
 /** The elements' own events are the source of truth for play state; only the deck in front speaks. */
-function bindElement(deck: Deck, n: number) {
-  const element = deck.audio;
-  const inFront = () => active === n;
+function bindSurface(
+  element: Pick<HTMLAudioElement, 'addEventListener' | 'currentTime' | 'ended'>,
+  deck: Deck,
+  n: number,
+  isIframeSurface: boolean,
+) {
+  const inFront = () => active === n && deck.engine.isUsingIframe() === isIframeSurface;
   const set = (status: PlayerStatus) => {
     if (!inFront()) return;
     if (usePlayer.getState().status === 'error' && status !== 'playing') return;
@@ -969,6 +984,11 @@ function bindElement(deck: Deck, n: number) {
   element.addEventListener('pause', () => {
     if (inFront() && 'mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
   });
+}
+
+function bindElement(deck: Deck, n: number) {
+  bindSurface(deck.audio, deck, n, false);
+  bindSurface(deck.engine.iframeControl() as unknown as HTMLAudioElement, deck, n, true);
 }
 
 // ---- Media Session (prompt §5.2 step 6) ---------------------------------------------

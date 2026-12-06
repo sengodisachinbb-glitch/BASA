@@ -10,6 +10,8 @@ import { ANNA_NAGAR_FIGURES_VIDEO_ID } from '@/data/music/promoted';
 import { useAppSettings } from '@/state/appSettings';
 import type { LoadedTrack, VideoStream } from '@/playback/youtube/engine';
 import { YouTubeEngine, SupersededError } from '@/playback/youtube/engine';
+import { botguard } from '@/playback/youtube/botguard';
+import { YoutubeIframeDeck } from '@/playback/youtube/iframeAdapter';
 import { trackLog } from '../trackLog';
 import { analyzeTrackBlob } from './automix';
 import { dspEngine } from './dspChain';
@@ -54,6 +56,7 @@ interface StreamInfoJson {
 export class UnifiedAudioEngine {
   readonly audio: HTMLAudioElement;
   private ytEngine: YouTubeEngine;
+  private iframeDeck: YoutubeIframeDeck;
   private loadSeq = 0;
   private currentVideoId: string | null = null;
   private objectUrlToRevoke: string | null = null;
@@ -66,6 +69,19 @@ export class UnifiedAudioEngine {
     this.ytEngine = new YouTubeEngine(audio);
     this.ytEngine.onFatal = (videoId, message) => this.onFatal?.(videoId, message);
     this.ytEngine.onRecovered = (track) => this.onRecovered?.(track);
+    this.iframeDeck = new YoutubeIframeDeck();
+  }
+
+  isUsingIframe(): boolean {
+    return this.iframeDeck.isActive;
+  }
+
+  iframeControl(): YoutubeIframeDeck {
+    return this.iframeDeck;
+  }
+
+  mediaControl(): HTMLAudioElement | YoutubeIframeDeck {
+    return this.iframeDeck.isActive ? this.iframeDeck : this.audio;
   }
 
   async warm(): Promise<void> {
@@ -320,6 +336,66 @@ export class UnifiedAudioEngine {
     return this.loadNonYoutube(alt.videoId, startSec, autoplay, seq, trackMeta);
   }
 
+  private async tryYoutubeWithBotguard(
+    videoId: string,
+    quality: ReturnType<typeof activeAudioQuality>,
+    seq: number,
+  ): Promise<StreamInfoJson | null> {
+    try {
+      await Promise.race([
+        botguard.init(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('BotGuard timeout')), 2500)),
+      ]);
+      const pot = await botguard.mint(videoId);
+      if (!pot || seq !== this.loadSeq) return null;
+      const resp = await fetch(
+        apiUrl(`/api/ytmusic/stream-info/${encodeURIComponent(videoId)}?quality=${encodeURIComponent(quality)}&pot=${encodeURIComponent(pot)}`),
+        { credentials: 'include' },
+      );
+      if (!resp.ok) return null;
+      const data = (await resp.json()) as StreamInfoJson;
+      return {
+        ...data,
+        streamPath: `${data.streamPath || `/api/ytmusic/stream/${encodeURIComponent(videoId)}?quality=${encodeURIComponent(quality)}`}&pot=${encodeURIComponent(pot)}`,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private async tryIframeFallback(
+    videoId: string,
+    startSec: number,
+    autoplay: boolean,
+    seq: number,
+    trackMeta: Track | undefined,
+    priorReason: string,
+  ): Promise<LoadedTrack> {
+    trackLog.w(`Backend YouTube CDN unavailable (${priorReason}); engaging browser YouTube embed playback`, videoId);
+    await this.stopDirect();
+    dspEngine.setTrackLoudnessDb(null);
+    const loaded = await this.iframeDeck.load(videoId, { startSec, autoplay, track: trackMeta });
+    if (seq !== this.loadSeq) {
+      this.iframeDeck.stop();
+      throw new SupersededError();
+    }
+    useNerdStats.getState().updateStats({
+      activeSource: 'youtube',
+      transportMode: 'youtube-iframe',
+      client: 'YOUTUBE_IFRAME',
+      container: 'iframe-embed',
+      codec: 'YouTube Embed (Browser IP)',
+      bitrateKbps: null,
+      sampleRateHz: 48000,
+      outputSampleRateHz: dspEngine.getContext()?.sampleRate ?? 48000,
+      bitDepth: null,
+      channels: 2,
+      lossless: false,
+      loudnessDb: null,
+    });
+    return loaded;
+  }
+
   private async loadYoutubeViaBackend(
     videoId: string,
     startSec: number,
@@ -351,7 +427,13 @@ export class UnifiedAudioEngine {
     if (!info && infoFailureReason) {
       const fallbackLoaded = await this.tryFallbackSource(videoId, startSec, autoplay, seq, trackMeta, quality, infoFailureReason);
       if (fallbackLoaded) return fallbackLoaded;
-      throw new Error(`Audio stream failed to load (${infoFailureReason})`);
+
+      info = await this.tryYoutubeWithBotguard(videoId, quality, seq);
+      if (seq !== this.loadSeq) throw new SupersededError();
+
+      if (!info) {
+        return this.tryIframeFallback(videoId, startSec, autoplay, seq, trackMeta, infoFailureReason);
+      }
     }
 
     const buildAttempt = (extraQuery = '') => ({
@@ -431,7 +513,7 @@ export class UnifiedAudioEngine {
 
       const fallbackLoaded = await this.tryFallbackSource(videoId, startSec, autoplay, seq, trackMeta, quality, errMsg);
       if (fallbackLoaded) return fallbackLoaded;
-      throw firstErr;
+      return this.tryIframeFallback(videoId, startSec, autoplay, seq, trackMeta, errMsg);
     }
   }
 
@@ -529,6 +611,7 @@ export class UnifiedAudioEngine {
   }
 
   private async stopDirect(): Promise<void> {
+    this.iframeDeck.stop();
     if (this.objectUrlToRevoke) {
       URL.revokeObjectURL(this.objectUrlToRevoke);
       this.objectUrlToRevoke = null;

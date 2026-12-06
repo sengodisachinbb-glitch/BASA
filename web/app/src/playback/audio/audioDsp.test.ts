@@ -12,6 +12,7 @@ import { isTrulyLossless, qualityTierLabel } from './nerdStats';
 import { DEFAULT_APP_SETTINGS } from '@/state/appSettings';
 import { apiUrl, partyServerOrigin } from '@/lib/runtimeUrls';
 import { buildMatchTargetFromTrack, selectBestSourceCandidate } from './sourceResolver';
+import { describeYoutubeIframeError, pickClosestIframeRate, YoutubeIframeDeck } from '@/playback/youtube/iframeAdapter';
 
 const track = (id: string, title = id, albumId: string | null = null, index: number | null = null): Track => ({
   videoId: id,
@@ -211,5 +212,18 @@ describe('NerdStats & Source Defaults Parity', () => {
     );
     expect(nonLosslessFallback?.videoId).toBe('saavn:bl-aac');
     expect(nonLosslessFallback?.lossless).toBe(false);
+  });
+
+  it('provides accurate YouTube IFrame browser-IP fallback telemetry and rate clamping', () => {
+    expect(pickClosestIframeRate(1.18, [0.5, 1, 1.25, 1.5, 2])).toBe(1.25);
+    expect(pickClosestIframeRate(0.6, [0.5, 1, 1.5])).toBe(0.5);
+    expect(describeYoutubeIframeError(150)).toContain('disabled embedded playback');
+    expect(describeYoutubeIframeError(100)).toContain('removed or marked private');
+
+    const deck = new YoutubeIframeDeck();
+    expect(deck.isActive).toBe(false);
+    deck.volume = 0.42;
+    expect(deck.volume).toBeCloseTo(0.42, 4);
+    deck.dispose();
   });
 });
