@@ -8,6 +8,7 @@ export interface NerdStatsState {
   codec: string;
   bitrateKbps: number | null;
   sampleRateHz: number | null;
+  outputSampleRateHz: number | null;
   bitDepth: number | null;
   channels: number;
   lossless: boolean;
@@ -48,7 +49,8 @@ const INITIAL: Omit<NerdStatsState, 'updateStats' | 'reset'> = {
   container: '—',
   codec: '—',
   bitrateKbps: null,
-  sampleRateHz: 48000,
+  sampleRateHz: null,
+  outputSampleRateHz: null,
   bitDepth: null,
   channels: 2,
   lossless: false,

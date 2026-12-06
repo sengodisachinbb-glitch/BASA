@@ -1,6 +1,7 @@
-import { withBackgroundVocals, type LyricLine } from './model';
+import { getLocalTrackRecord } from '@/lib/localLibrary';
+import { line as mkLine, withBackgroundVocals, type LyricLine } from './model';
 import { lyricsGet } from './http';
-import type { Parsed } from './parse';
+import { parseEnhancedLrc, parseLrc, type Parsed } from './parse';
 import * as providers from './providers';
 import { enabledSources, useLyricsSettings } from './settings';
 import { artistForLyricsSearch, forLyricsSearch, sourceById, type LyricsSourceId } from './sources';
@@ -84,6 +85,33 @@ export interface LookupOptions {
 }
 
 export async function lookupLyrics(track: LyricsTrack, { only, onSource }: LookupOptions = {}): Promise<LyricsResult | null> {
+  // EmbeddedLyrics.kt parity: check embedded container lyrics inside device-local files first
+  if (!only && track.videoId.startsWith('local:')) {
+    const localRec = await getLocalTrackRecord(track.videoId.slice(6)).catch(() => null);
+    const raw = localRec?.embeddedLyrics?.trim();
+    if (raw) {
+      const enh = parseEnhancedLrc(raw);
+      const lrc = enh.length ? enh : parseLrc(raw);
+      const rawLines = lrc.length
+        ? lrc
+        : raw
+            .split('\n')
+            .filter((textLine) => textLine.trim())
+            .map((text) => mkLine(0, text.trim()));
+      if (rawLines.some((item) => item.text.trim())) {
+        const lines = withBackgroundVocals(rawLines);
+        return {
+          source: 'lrclib',
+          label: 'Embedded Tag',
+          lines,
+          ttml: writeTtml(lines),
+          wordSynced: lines.some((item) => item.words.length),
+          synced: lines.some((item) => item.timeMs > 0 || item.words.length),
+        };
+      }
+    }
+  }
+
   const sequence = only ? [only] : enabledSources();
   if (!sequence.length) return null;
   const key = `${track.videoId}|${track.durationMs}|${track.title}|${track.artist}|${only ?? ''}|${sequence.join(',')}`;

@@ -106,9 +106,10 @@ export default function DebugPage() {
             </div>
           </div>
           <div>
-            <div className="text-tertiary">Audio Engine</div>
+            <div className="text-tertiary">Source vs Output</div>
             <div className="font-mono text-primary">
-              {nerd.sampleRateHz ?? 48000} Hz{nerd.bitDepth ? ` / ${nerd.bitDepth}-bit` : ''} · {nerd.latencyMs ?? 0} ms
+              {nerd.sampleRateHz ? `${nerd.sampleRateHz} Hz` : '—'}{nerd.bitDepth ? ` / ${nerd.bitDepth}-bit` : ''}
+              {nerd.outputSampleRateHz && nerd.outputSampleRateHz !== nerd.sampleRateHz ? ` · Out ${nerd.outputSampleRateHz} Hz` : ''} · {nerd.latencyMs ?? 0} ms
             </div>
           </div>
           <div>

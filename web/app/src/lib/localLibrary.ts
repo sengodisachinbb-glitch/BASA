@@ -255,13 +255,25 @@ export async function listLocalTracks(filterNonMusic = true): Promise<LocalTrack
   return filtered.sort((a, b) => b.addedAt - a.addedAt);
 }
 
-export async function getLocalTrackPlayback(localId: string): Promise<{ url: string; record: LocalTrackRecord } | null> {
+export async function getLocalTrackRecord(localId: string): Promise<LocalTrackRecord | null> {
+  const database = await db();
+  return ((await database.get(META_STORE, localId)) as LocalTrackRecord | undefined) ?? null;
+}
+
+export async function getLocalTrackBlob(localId: string): Promise<Blob | null> {
+  const database = await db();
+  const blobEntry = (await database.get(BLOB_STORE, localId)) as StoredBlobRecord | undefined;
+  return blobEntry?.blob ?? null;
+}
+
+export async function getLocalTrackPlayback(localId: string): Promise<{ url: string; blob: Blob; record: LocalTrackRecord } | null> {
   const database = await db();
   const record = (await database.get(META_STORE, localId)) as LocalTrackRecord | undefined;
   const blobEntry = (await database.get(BLOB_STORE, localId)) as StoredBlobRecord | undefined;
   if (!record || !blobEntry?.blob) return null;
   return {
     url: URL.createObjectURL(blobEntry.blob),
+    blob: blobEntry.blob,
     record,
   };
 }

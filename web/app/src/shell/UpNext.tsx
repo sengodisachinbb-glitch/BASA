@@ -230,10 +230,11 @@ export function UpNext() {
             </span>
           </div>
           <div className="flex justify-between">
-            <span>Sample / Bit Depth / Latency</span>
+            <span>Source / Output / Latency</span>
             <span className="font-mono text-primary">
               {nerd.sampleRateHz ? `${nerd.sampleRateHz} Hz` : '—'}
-              {nerd.bitDepth ? ` / ${nerd.bitDepth}-bit` : ''}
+              {nerd.bitDepth ? `/${nerd.bitDepth}-bit` : ''}
+              {nerd.outputSampleRateHz && nerd.outputSampleRateHz !== nerd.sampleRateHz ? ` → ${nerd.outputSampleRateHz} Hz` : ''}
               {nerd.latencyMs !== null ? ` · ${nerd.latencyMs} ms` : ''}
             </span>
           </div>

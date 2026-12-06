@@ -22,8 +22,9 @@ import {
 } from '@/playback/queue/timeline';
 import { trackLog } from '@/playback/trackLog';
 import type { LoadedTrack } from '@/playback/youtube/engine';
+import { getLocalTrackBlob } from '@/lib/localLibrary';
 import { dspEngine } from '@/playback/audio/dspChain';
-import { evaluateTransitionCurve, planTransition, type TransitionPlan } from '@/playback/audio/automix';
+import { analyzeTrackBlob, evaluateTransitionCurve, getCachedTrackAnalysis, planTransition, type TransitionPlan } from '@/playback/audio/automix';
 import { useNerdStats } from '@/playback/audio/nerdStats';
 import { installPlayerLifecycleHooks, useSleepTimer } from '@/playback/audio/playerIntegration';
 import type { UnifiedAudioEngine } from '@/playback/audio/unifiedEngine';
@@ -97,7 +98,62 @@ interface PlayerState extends Settings {
 // ---- Settings, kept across visits ---------------------------------------------------
 
 const SETTINGS_KEY = 'basa:player';
+const SESSION_KEY = 'basa:player-session';
 const DEFAULT_SETTINGS: Settings = { shuffle: false, repeat: 'off', autoplay: true, volume: 1, muted: false, crossfadeSec: 0 };
+
+interface SavedSession {
+  queue: QueueEntry[];
+  index: number;
+  nowPlaying: NowPlaying | null;
+  positionSec: number;
+}
+
+let restoredStartSec = 0;
+
+function loadSession(): Pick<PlayerState, 'queue' | 'index' | 'nowPlaying' | 'status'> {
+  if (typeof localStorage === 'undefined') return { queue: [], index: -1, nowPlaying: null, status: 'idle' };
+  try {
+    const parsed = JSON.parse(localStorage.getItem(SESSION_KEY) ?? 'null') as SavedSession | null;
+    if (!parsed || !Array.isArray(parsed.queue) || parsed.index < 0 || parsed.index >= parsed.queue.length || !parsed.nowPlaying) {
+      return { queue: [], index: -1, nowPlaying: null, status: 'idle' };
+    }
+    restoredStartSec = Math.max(0, Number(parsed.positionSec) || 0);
+    return {
+      queue: parsed.queue,
+      index: parsed.index,
+      nowPlaying: parsed.nowPlaying,
+      status: 'paused',
+    };
+  } catch {
+    return { queue: [], index: -1, nowPlaying: null, status: 'idle' };
+  }
+}
+
+function saveSession(positionSec?: number) {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    const { queue, index, nowPlaying } = usePlayer.getState();
+    if (!queue.length || index < 0 || !nowPlaying) {
+      localStorage.removeItem(SESSION_KEY);
+      return;
+    }
+    const slimQueue = queue.slice(0, 80).map((e) => ({
+      ...e,
+      track: {
+        ...e.track,
+        thumbnail: e.track.thumbnail && e.track.thumbnail.startsWith('data:') && e.track.thumbnail.length > 8192 ? null : e.track.thumbnail,
+      },
+    }));
+    const slimNp = {
+      ...nowPlaying,
+      artworkUrl: nowPlaying.artworkUrl && nowPlaying.artworkUrl.startsWith('data:') && nowPlaying.artworkUrl.length > 8192 ? null : nowPlaying.artworkUrl,
+    };
+    const pos = typeof positionSec === 'number' ? positionSec : (getAudio()?.currentTime ?? restoredStartSec);
+    localStorage.setItem(SESSION_KEY, JSON.stringify({ queue: slimQueue, index, nowPlaying: slimNp, positionSec: Math.round(pos) }));
+  } catch {
+    // Ignore quota limits
+  }
+}
 
 function loadSettings(): Settings {
   try {
@@ -229,10 +285,7 @@ let canonical: Map<string, number> | null = null;
 
 export const usePlayer = create<PlayerState>()((set, get) => ({
   ...loadSettings(),
-  queue: [],
-  index: -1,
-  nowPlaying: null,
-  status: 'idle',
+  ...loadSession(),
   error: null,
   deck: 0,
 
@@ -344,8 +397,9 @@ export const usePlayer = create<PlayerState>()((set, get) => ({
     // A listener in a party the host has locked: the press moves this device alone.
     if (partyHooks?.onLockedTransport(resuming)) return;
     if (!audio || status === 'error') {
-      // A stopped or failed track starts again from where it was.
-      void startAt(index, { startSec: audio?.currentTime ?? 0 });
+      // A stopped, failed, or page-refreshed track starts again from where it left off.
+      void startAt(index, { startSec: audio?.currentTime || restoredStartSec || 0 });
+      restoredStartSec = 0;
     } else if (audio.paused) {
       // In a party, a resume waits for the instant the server schedules for everyone.
       if (!partyHooks?.shouldDeferPlay()) void audio.play().catch((e: unknown) => trackLog.w(`play() refused: ${String(e)}`));
@@ -738,6 +792,12 @@ function maybeCrossfade() {
     return;
   }
 
+  if (remaining <= 15 && useAppSettings.getState().smartFadeEnabled) {
+    const nextEntry = plan.queue[plan.index]!.track;
+    if (nextEntry.videoId.startsWith('local:') && !getCachedTrackAnalysis(nextEntry.videoId)) {
+      void getLocalTrackBlob(nextEntry.videoId.slice(6)).then((b) => (b ? analyzeTrackBlob(nextEntry.videoId, b) : null));
+    }
+  }
   if (remaining > targetFadeSec || remaining < 0.75) return;
 
   if (prearm) {
@@ -754,7 +814,7 @@ function maybeCrossfade() {
   trackLog.i(`${tPlan.style} transition over ${Math.round(remaining)}s (${tPlan.reason})`, entry.track.videoId);
 
   back.engine
-    .load(entry.track.videoId, { autoplay: true })
+    .load(entry.track.videoId, { startSec: tPlan.incomingCueSec || 0, autoplay: true })
     .then((track) => {
       if (!fade || fade.token !== token || !decks) return;
       fade.pending = false;
@@ -835,6 +895,7 @@ function applyTrack(track: LoadedTrack, from?: Track) {
     streamInfo: `${track.format} via ${track.client}`,
   };
   usePlayer.setState({ nowPlaying, error: null });
+  saveSession();
   updateMediaSession(nowPlaying);
   followVideo();
 }
@@ -857,7 +918,10 @@ function bindElement(deck: Deck, n: number) {
   };
   element.addEventListener('playing', () => set('playing'));
   element.addEventListener('pause', () => {
-    if (!element.ended) set('paused');
+    if (!element.ended) {
+      set('paused');
+      if (inFront()) saveSession(element.currentTime);
+    }
   });
   element.addEventListener('waiting', () => set('buffering'));
   element.addEventListener('ended', () => {
@@ -879,8 +943,15 @@ function bindElement(deck: Deck, n: number) {
     // The queue moving on by itself is the user's intent, as far as a party is concerned.
     void advance(true).then(intent);
   });
+  let lastSessionSaveSec = -1;
   element.addEventListener('timeupdate', () => {
-    if (inFront()) maybeCrossfade();
+    if (!inFront()) return;
+    maybeCrossfade();
+    const curSec = Math.floor(element.currentTime);
+    if (curSec > 0 && curSec % 5 === 0 && curSec !== lastSessionSaveSec) {
+      lastSessionSaveSec = curSec;
+      saveSession(element.currentTime);
+    }
   });
   for (const event of ['durationchange', 'ratechange', 'seeked'] as const) {
     element.addEventListener(event, () => {

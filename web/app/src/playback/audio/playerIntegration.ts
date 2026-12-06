@@ -284,7 +284,11 @@ export function installPlayerLifecycleHooks(
       const lat = Math.round(((ctx.baseLatency ?? 0.01) + (ctx.outputLatency ?? 0.01)) * 1000);
       if (Number.isFinite(lat)) {
         const curRate = useNerdStats.getState().sampleRateHz;
-        useNerdStats.getState().updateStats({ latencyMs: lat, ...(curRate ? {} : { sampleRateHz: ctx.sampleRate }) });
+        useNerdStats.getState().updateStats({
+          latencyMs: lat,
+          outputSampleRateHz: ctx.sampleRate,
+          ...(curRate ? {} : { sampleRateHz: ctx.sampleRate }),
+        });
       }
     }
   }, 250);

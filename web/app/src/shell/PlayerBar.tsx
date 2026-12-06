@@ -173,7 +173,7 @@ export function PlayerBar() {
             onClick={() => setFullScreen(true)}
             aria-label="Open Now Playing"
           >
-            <Artwork src={nowPlaying.artworkUrl} displayWidth={36} radius="50%" />
+            <Artwork src={nowPlaying.artworkUrl} displayWidth={36} radius="50%" className="size-9 shrink-0" />
             <div className="min-w-0 flex-1">
               <div className="truncate type-body-emphasized text-primary">{nowPlaying.title || 'Loading…'}</div>
               <div className="truncate type-callout text-secondary">{nowPlaying.artist || 'BASA'}</div>

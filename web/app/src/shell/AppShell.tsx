@@ -31,6 +31,7 @@ export function AppShell() {
 
   const bannerDismissed = useUi((s) => s.installBannerDismissed);
   const dismissBanner = useUi((s) => s.dismissInstallBanner);
+  const sidePanel = useUi((s) => s.sidePanel);
   const fullScreen = useUi((s) => s.fullScreen);
   const pwa = usePwa();
 
@@ -70,7 +71,8 @@ export function AppShell() {
         <MobileTopBar />
         <main
           id="scrollable-page"
-          className="absolute inset-0 overflow-x-hidden overflow-y-auto pl-(--web-navigation-width) [scrollbar-gutter:stable] data-tint:bg-(--page-tint) data-tint:transition-[background-color] data-tint:duration-300 data-tint:ease-in max-sm:pt-(--mobile-top-bar-height) max-sm:pl-0"
+          data-panel-open={sidePanel !== null || undefined}
+          className="absolute inset-0 overflow-x-hidden overflow-y-auto pl-(--web-navigation-width) transition-[padding-inline-end] duration-(--duration-panel) ease-panel [scrollbar-gutter:stable] sm:data-panel-open:pr-(--side-panel-width) data-tint:bg-(--page-tint) data-tint:transition-[background-color] data-tint:duration-300 data-tint:ease-in max-sm:pt-(--mobile-top-bar-height) max-sm:pl-0"
         >
           <div className="min-h-full pb-[calc(var(--player-pill-height)+var(--player-bottom-offset)+44px)]">
             <Outlet />

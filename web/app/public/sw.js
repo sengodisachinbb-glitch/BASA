@@ -4,6 +4,8 @@ const OFFLINE_MEDIA_CACHE = 'basa-offline-media-v1';
 const APP_SHELL_URLS = [
   '/',
   '/home',
+  '/local',
+  '/offline',
   '/manifest.webmanifest',
   '/favicon.svg',
   '/icons/icon-192.png',

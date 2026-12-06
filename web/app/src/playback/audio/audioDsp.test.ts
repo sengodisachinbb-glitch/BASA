@@ -7,7 +7,7 @@ import {
   matchingPreset,
   toneCurve,
 } from './equalizerPresets';
-import { evaluateTransitionCurve, planTransition } from './automix';
+import { alignTempoOctave, analyzePcmSamples, evaluateTransitionCurve, planTransition } from './automix';
 import { isTrulyLossless, qualityTierLabel } from './nerdStats';
 import { DEFAULT_APP_SETTINGS } from '@/state/appSettings';
 
@@ -89,6 +89,43 @@ describe('Automix TransitionPlanner', () => {
     expect(plan.style).toBe('DJ_BLEND');
     const mid = evaluateTransitionCurve(plan, 0.5, 1.0);
     expect(mid.out.gain ** 2 + mid.in.gain ** 2).toBeCloseTo(1.0, 4);
+  });
+
+  it('degrades to FILTER_ONLY without beat stretching when PCM analysis is absent', () => {
+    const plan = planTransition({
+      outgoing: track('raw1', 'Unanalyzed A'),
+      incoming: track('raw2', 'Unanalyzed B'),
+      smartFadeEnabled: true,
+      automixMode: 'ACCURATE',
+      crossfadeSec: 6,
+      outgoingDurationSec: 210,
+    });
+    expect(plan.tier).toBe('FILTER_ONLY');
+    expect(plan.style).toBe('DJ_FILTER');
+    expect(plan.playbackRateRatio).toBe(1);
+    expect(plan.estimatedOutBpm).toBeNull();
+  });
+
+  it('folds octave tempi cleanly and detects real PCM beat grids with confidence >= 0.55', () => {
+    expect(alignTempoOctave(60, 120)).toBe(60);
+    expect(alignTempoOctave(128, 64)).toBe(128);
+
+    const sr = 8000;
+    const total = sr * 48;
+    const pcm = new Float32Array(total);
+    const beatSamples = sr * 0.5; // 120 BPM sharp kick pulse every 0.5s starting at 1.0s
+    for (let i = sr; i < total - sr; i++) {
+      const phase = (i - sr) % beatSamples;
+      if (phase < 400) {
+        pcm[i] = Math.sin((2 * Math.PI * 100 * phase) / sr) * Math.exp(-phase / 120);
+      }
+    }
+    const analysis = analyzePcmSamples('beat-120', pcm, sr);
+    expect(analysis.bpm).toBeGreaterThanOrEqual(116);
+    expect(analysis.bpm).toBeLessThanOrEqual(124);
+    expect(analysis.beatConfidence).toBeGreaterThanOrEqual(0.55);
+    expect(analysis.audibleStartSec).toBeGreaterThanOrEqual(0.85);
+    expect(analysis.audibleStartSec).toBeLessThanOrEqual(1.05);
   });
 });
 

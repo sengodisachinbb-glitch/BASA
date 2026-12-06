@@ -9,6 +9,7 @@ import { useAppSettings } from '@/state/appSettings';
 import type { LoadedTrack, VideoStream } from '@/playback/youtube/engine';
 import { YouTubeEngine, SupersededError } from '@/playback/youtube/engine';
 import { trackLog } from '../trackLog';
+import { analyzeTrackBlob } from './automix';
 import { dspEngine } from './dspChain';
 import { useNerdStats } from './nerdStats';
 
@@ -95,7 +96,8 @@ export class UnifiedAudioEngine {
         container: cached.entry.mimeType,
         codec: cached.entry.mimeType,
         bitrateKbps: null,
-        sampleRateHz: dspEngine.getContext()?.sampleRate ?? 48000,
+        sampleRateHz: null,
+        outputSampleRateHz: dspEngine.getContext()?.sampleRate ?? 48000,
         bitDepth: null,
         lossless: offlineLossless,
         loudnessDb: null,
@@ -202,6 +204,7 @@ export class UnifiedAudioEngine {
       }
       this.objectUrlToRevoke = localPlay.url;
       const r = localPlay.record;
+      void analyzeTrackBlob(videoId, localPlay.blob);
       useNerdStats.getState().updateStats({
         activeSource: 'local',
         transportMode: 'direct-local',
@@ -209,7 +212,8 @@ export class UnifiedAudioEngine {
         container: r.container,
         codec: r.codec,
         bitrateKbps: r.bitrateKbps,
-        sampleRateHz: r.sampleRateHz ?? dspEngine.getContext()?.sampleRate ?? 48000,
+        sampleRateHz: r.sampleRateHz,
+        outputSampleRateHz: dspEngine.getContext()?.sampleRate ?? 48000,
         bitDepth: r.bitDepth,
         channels: r.channels,
         lossless: r.lossless,
@@ -242,6 +246,7 @@ export class UnifiedAudioEngine {
         codec: sMeta?.codec ?? 'mp4a.40.2',
         bitrateKbps: kbps,
         sampleRateHz: sMeta?.sampleRate ?? 44100,
+        outputSampleRateHz: dspEngine.getContext()?.sampleRate ?? 48000,
         bitDepth: null,
         lossless: false,
         loudnessDb: null,
@@ -311,6 +316,7 @@ export class UnifiedAudioEngine {
       codec: info?.fullMimeType || info?.mimeType || 'opus',
       bitrateKbps: info?.bitrateKbps ?? null,
       sampleRateHz: info?.sampleRate ?? 48000,
+      outputSampleRateHz: dspEngine.getContext()?.sampleRate ?? 48000,
       bitDepth: null,
       channels: info?.channels ?? 2,
       lossless: false,

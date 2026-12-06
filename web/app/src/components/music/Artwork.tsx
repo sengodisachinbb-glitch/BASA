@@ -13,7 +13,7 @@ interface ArtworkProps {
   eager?: boolean;
 }
 
-const frame = 'relative isolate w-full overflow-hidden bg-joe artwork-stroke';
+const frameBase = 'relative isolate overflow-hidden bg-joe artwork-stroke';
 
 /**
  * Fixed-aspect artwork: a neutral placeholder until the image decodes, then a
@@ -27,6 +27,7 @@ export function Artwork({ src, displayWidth, aspect = 1, radius, className, eage
   const [attempt, setAttempt] = useState(0);
   const sized = src ? sizedArtwork(src, displayWidth, aspect) : null;
   const url = attempt >= 2 || sized === src ? src : sized;
+  const frame = className && /\b(w-|size-)/.test(className) ? frameBase : `${frameBase} w-full`;
   return (
     <div
       className={className ? `${frame} ${className}` : frame}

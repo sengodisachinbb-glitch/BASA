@@ -288,8 +288,15 @@ class BasaDspEngine {
     this.silenceSampleBuf = new Float32Array(1024);
     let quietStreak = 0;
 
+    // Dual-threshold Schmitt trigger + ~600ms sustained silence requirement prevents
+    // cutting soft vocals, ambient passages, or intentional short musical rests.
+    const ENTER_SILENCE_DB = -54;
+    const EXIT_SILENCE_DB = -45;
+    const SUSTAINED_FRAMES = 6;
+
     this.silenceTimer = window.setInterval(() => {
       const settings = useAppSettings.getState();
+      const baseSpeed = Math.max(0.5, Math.min(2.0, settings.playbackSpeed || 1));
       if (!settings.skipSilence || !this.analyser || !this.silenceSampleBuf) {
         if (this.inSilenceBoost) {
           this.inSilenceBoost = false;
@@ -299,8 +306,24 @@ class BasaDspEngine {
         return;
       }
 
-      const playing = this.decks.filter((d) => !d.audio.paused && d.audio.currentTime > 1.5 && d.audio.duration > 10);
-      if (playing.length === 0) return;
+      const playing = this.decks.filter(
+        (d) =>
+          !d.audio.paused &&
+          d.audio.currentTime > 1.0 &&
+          Number.isFinite(d.audio.duration) &&
+          d.audio.duration > 10 &&
+          d.audio.duration - d.audio.currentTime > 1.5,
+      );
+      if (playing.length === 0) {
+        if (this.inSilenceBoost) {
+          this.inSilenceBoost = false;
+          this.decks.forEach((d) => {
+            d.audio.playbackRate = baseSpeed;
+          });
+        }
+        quietStreak = 0;
+        return;
+      }
 
       this.analyser.getFloatTimeDomainData(this.silenceSampleBuf);
       let sumSq = 0;
@@ -311,24 +334,26 @@ class BasaDspEngine {
       const rms = Math.sqrt(sumSq / this.silenceSampleBuf.length);
       const db = rms > 1e-6 ? 20 * Math.log10(rms) : -120;
 
-      if (db < -50) {
-        quietStreak++;
-        if (quietStreak >= 3 && !this.inSilenceBoost) {
-          this.inSilenceBoost = true;
-          playing.forEach((d) => {
-            d.audio.playbackRate = Math.min(2.5, Math.max(1.85, (settings.playbackSpeed || 1) * 1.85));
-          });
+      if (!this.inSilenceBoost) {
+        if (db < ENTER_SILENCE_DB) {
+          quietStreak++;
+          if (quietStreak >= SUSTAINED_FRAMES) {
+            this.inSilenceBoost = true;
+            playing.forEach((d) => {
+              d.audio.playbackRate = Math.min(2.5, Math.max(1.85, baseSpeed * 1.85));
+            });
+          }
+        } else {
+          quietStreak = 0;
         }
-      } else {
+      } else if (db > EXIT_SILENCE_DB) {
         quietStreak = 0;
-        if (this.inSilenceBoost) {
-          this.inSilenceBoost = false;
-          playing.forEach((d) => {
-            d.audio.playbackRate = Math.max(0.5, Math.min(2.0, settings.playbackSpeed || 1));
-          });
-        }
+        this.inSilenceBoost = false;
+        playing.forEach((d) => {
+          d.audio.playbackRate = baseSpeed;
+        });
       }
-    }, 120);
+    }, 100);
   }
 }
 
