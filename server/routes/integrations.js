@@ -53,6 +53,166 @@ function isoDurationToSec(iso) {
   return Number.isFinite(sec) && sec > 0 ? sec : null;
 }
 
+const YOUTUBE_READONLY_SCOPES = new Set([
+  'https://www.googleapis.com/auth/youtube.readonly',
+  'https://www.googleapis.com/auth/youtube',
+  'https://www.googleapis.com/auth/youtube.force-ssl',
+]);
+
+function parseGrantedScopes(scopeStr) {
+  return String(scopeStr || '')
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function hasYoutubeReadonlyScope(scopeStr) {
+  const scopes = parseGrantedScopes(scopeStr);
+  if (scopes.includes('youtube.readonly')) return true; // Legacy stored shorthand fallback from prior versions
+  return scopes.some((s) => YOUTUBE_READONLY_SCOPES.has(s));
+}
+
+function isScopeExplicitlyMissingYoutube(scopeStr) {
+  const scopes = parseGrantedScopes(scopeStr);
+  if (!scopes.length) return false;
+  return !hasYoutubeReadonlyScope(scopeStr);
+}
+
+async function parseGoogleApiError(endpoint, resp) {
+  const rawText = await resp.text().catch(() => '');
+  let parsedJson = null;
+  try {
+    parsedJson = rawText ? JSON.parse(rawText) : null;
+  } catch {
+    parsedJson = null;
+  }
+  const errObj = parsedJson?.error;
+  const firstErr = Array.isArray(errObj?.errors) ? errObj.errors[0] : null;
+  const firstDetail = Array.isArray(errObj?.details) ? errObj.details[0] : null;
+  const reason = String(firstErr?.reason || firstDetail?.reason || errObj?.status || `http_${resp.status}`);
+  const upstreamMessage = String(firstErr?.message || errObj?.message || rawText.slice(0, 300) || `Google returned HTTP ${resp.status}`);
+
+  let category = 'provider_restriction';
+  let friendlyMessage = upstreamMessage;
+  if (resp.status === 401 || reason === 'authError' || reason === 'invalidCredentials' || errObj?.status === 'UNAUTHENTICATED') {
+    category = 'expired_authorization';
+    friendlyMessage = 'Google authorization expired or was revoked. Reconnect your Google account.';
+  } else if (
+    reason === 'accessNotConfigured' ||
+    reason === 'SERVICE_DISABLED' ||
+    /has not been used in project|API has not been used|is disabled/i.test(upstreamMessage)
+  ) {
+    category = 'api_disabled';
+    friendlyMessage =
+      'YouTube Data API v3 is disabled for this Google Cloud OAuth project. Enable youtube.googleapis.com in Google Cloud Console, or use Playlist Link / Google Takeout import below.';
+  } else if (
+    reason === 'insufficientPermissions' ||
+    reason === 'ACCESS_TOKEN_SCOPE_INSUFFICIENT' ||
+    reason === 'insufficientScopes' ||
+    /insufficient authentication scopes|insufficient permission/i.test(upstreamMessage)
+  ) {
+    category = 'insufficient_permissions';
+    friendlyMessage =
+      'The connected Google session is missing the youtube.readonly permission. Reauthorize Google and ensure "See your YouTube account" is checked.';
+  } else if (
+    reason === 'youtubeSignupRequired' ||
+    reason === 'channelNotFound' ||
+    reason === 'accountDisabled' ||
+    reason === 'accountSuspended'
+  ) {
+    category = 'channel_missing_or_mismatch';
+    friendlyMessage =
+      'This Google identity does not have an active YouTube channel, or your YouTube Music playlists live under a different Brand channel. Reconnect and pick the right YouTube channel, or import by link / Takeout.';
+  } else if (
+    reason === 'quotaExceeded' ||
+    reason === 'dailyLimitExceeded' ||
+    reason === 'rateLimitExceeded' ||
+    reason === 'userRateLimitExceeded' ||
+    resp.status === 429
+  ) {
+    category = 'quota_exceeded';
+    friendlyMessage =
+      'YouTube Data API daily quota or rate limit was exceeded. Try again later or import playlists via link / Google Takeout.';
+  } else if (resp.status === 404 || reason === 'playlistNotFound') {
+    category = 'not_found';
+    friendlyMessage = 'Requested YouTube playlist or video resource was not found or is private to another channel.';
+  } else if (resp.status >= 500) {
+    category = 'upstream_network_error';
+    friendlyMessage = `YouTube Data API upstream error (HTTP ${resp.status}). Try again shortly.`;
+  }
+
+  // Sanitized diagnostic log: zero access tokens, refresh tokens, secrets, or Authorization headers
+  console.warn(
+    `[google-youtube] endpoint=${endpoint} httpStatus=${resp.status} category=${category} reason=${reason} message=${JSON.stringify(upstreamMessage)}`,
+  );
+
+  return {
+    httpStatus: resp.status,
+    category,
+    reason,
+    message: upstreamMessage,
+    friendlyMessage,
+  };
+}
+
+function parseTakeoutPlaylistCsv(csvText) {
+  const lines = String(csvText || '')
+    .replace(/^\uFEFF/, '')
+    .split(/\r?\n/)
+    .filter((l) => l.trim().length > 0);
+  if (!lines.length) return [];
+
+  const splitCsvLine = (line) => {
+    const cols = [];
+    let cur = '';
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (ch === '"') {
+        if (inQuotes && line[i + 1] === '"') {
+          cur += '"';
+          i++;
+        } else {
+          inQuotes = !inQuotes;
+        }
+      } else if (ch === ',' && !inQuotes) {
+        cols.push(cur.trim());
+        cur = '';
+      } else {
+        cur += ch;
+      }
+    }
+    cols.push(cur.trim());
+    return cols;
+  };
+
+  const firstCols = splitCsvLine(lines[0]).map((c) => c.toLowerCase());
+  const idIdx = firstCols.findIndex((c) => c === 'video id' || c === 'video_id' || c === 'id');
+  const titleIdx = firstCols.findIndex((c) => c === 'title' || c === 'video title' || c === 'song title');
+  const artistIdx = firstCols.findIndex((c) => c === 'artist' || c === 'channel' || c === 'channel title');
+  const hasHeader = idIdx >= 0 || firstCols.some((c) => c.includes('video') || c.includes('timestamp'));
+  const startRow = hasHeader ? 1 : 0;
+  const colIdx = idIdx >= 0 ? idIdx : 0;
+
+  const out = [];
+  const seen = new Set();
+  for (let i = startRow; i < lines.length; i++) {
+    const cols = splitCsvLine(lines[i]);
+    const rawId = (cols[colIdx] || '').trim();
+    const idMatch = /(?:[?&]v=|youtu\.be\/)([A-Za-z0-9_-]{11})/.exec(rawId) || /^([A-Za-z0-9_-]{11})$/.exec(rawId);
+    if (!idMatch) continue;
+    const videoId = idMatch[1];
+    if (seen.has(videoId)) continue;
+    seen.add(videoId);
+    out.push({
+      videoId,
+      title: titleIdx >= 0 && cols[titleIdx] ? cols[titleIdx] : '',
+      artist: artistIdx >= 0 && cols[artistIdx] ? cols[artistIdx] : '',
+    });
+  }
+  return out;
+}
+
 async function resolveOAuthTargetUser(entryUserId, { provider, providerUserId, email, displayName, avatarUrl }) {
   if (entryUserId && entryUserId !== DEFAULT_USER_ID) {
     const u = await one('SELECT * FROM users WHERE id = ?', [entryUserId]);
@@ -297,7 +457,7 @@ export function createIntegrationsRouter() {
     u.searchParams.set('redirect_uri', config.google.redirectUri);
     u.searchParams.set('response_type', 'code');
     u.searchParams.set('access_type', 'offline');
-    u.searchParams.set('prompt', 'consent');
+    u.searchParams.set('prompt', 'select_account consent');
     u.searchParams.set('scope', 'openid profile email https://www.googleapis.com/auth/youtube.readonly');
     u.searchParams.set('code_challenge', codeChallenge);
     u.searchParams.set('code_challenge_method', 'S256');
@@ -308,9 +468,13 @@ export function createIntegrationsRouter() {
   router.get('/google/callback', async (req, res) => {
     const code = typeof req.query.code === 'string' ? req.query.code : '';
     const state = typeof req.query.state === 'string' ? req.query.state : '';
+    const oauthErr = typeof req.query.error === 'string' ? req.query.error : '';
     const entry = pendingStates.get(state);
     pendingStates.delete(state);
     const returnTo = entry?.returnTo || '/settings/youtube';
+    if (oauthErr) {
+      return res.redirect(frontendUrlFor(`${returnTo}?oauth=google_error&detail=${encodeURIComponent(oauthErr)}`));
+    }
     if (!code || !entry || entry.provider !== 'google' || Date.now() - entry.createdAt > 15 * 60_000) {
       return res.redirect(frontendUrlFor(`${returnTo}?oauth=google_error`));
     }
@@ -344,17 +508,27 @@ export function createIntegrationsRouter() {
         avatarUrl: profile.picture || null,
       });
 
+      const grantedScope = typeof tokens.scope === 'string' ? tokens.scope : '';
+      const hasYoutubeScope = hasYoutubeReadonlyScope(grantedScope);
+
       await upsertAccount(targetUser.id, 'google', {
         providerUserId,
         displayName,
         avatarUrl: profile.picture || null,
-        scope: tokens.scope || 'youtube.readonly',
+        scope: grantedScope,
         tokens: {
           access_token: tokens.access_token,
           refresh_token: tokens.refresh_token || null,
           expires_at: Date.now() + (Number(tokens.expires_in) || 3600) * 1000,
         },
-        metadata: { email: profile.email || null, needsReconnect: false, lastError: null, connectedAt: Date.now() },
+        metadata: {
+          email: profile.email || null,
+          grantedScopes: parseGrantedScopes(grantedScope),
+          hasYoutubeScope,
+          needsReconnect: false,
+          lastError: null,
+          connectedAt: Date.now(),
+        },
       });
 
       const sessionToken = signSessionToken(targetUser);
@@ -388,17 +562,26 @@ export function createIntegrationsRouter() {
         });
         const refreshed = await r.json().catch(() => ({}));
         if (!r.ok || !refreshed.access_token) {
+          console.warn(`[google-oauth] token refresh failed httpStatus=${r.status} error=${refreshed.error || 'unknown'}`);
           await markAccountReconnectRequired(acc, refreshed.error_description || refreshed.error || 'Google session expired.');
           return null;
         }
         tokens.access_token = refreshed.access_token;
         if (refreshed.refresh_token) tokens.refresh_token = refreshed.refresh_token;
         tokens.expires_at = Date.now() + (Number(refreshed.expires_in) || 3600) * 1000;
+        const nextScope = typeof refreshed.scope === 'string' && refreshed.scope ? refreshed.scope : acc.scope;
         let meta = {};
         try { meta = JSON.parse(acc.metadata_json || '{}'); } catch {}
-        await run('UPDATE connected_accounts SET encrypted_tokens = ?, metadata_json = ?, updated_at = ? WHERE id = ?', [
+        await run('UPDATE connected_accounts SET scope = ?, encrypted_tokens = ?, metadata_json = ?, updated_at = ? WHERE id = ?', [
+          nextScope,
           encryptSecret(tokens),
-          JSON.stringify({ ...meta, needsReconnect: false, lastError: null }),
+          JSON.stringify({
+            ...meta,
+            grantedScopes: parseGrantedScopes(nextScope),
+            hasYoutubeScope: hasYoutubeReadonlyScope(nextScope),
+            needsReconnect: false,
+            lastError: null,
+          }),
           Date.now(),
           acc.id,
         ]);
@@ -409,137 +592,189 @@ export function createIntegrationsRouter() {
     return tokens.access_token || null;
   }
 
-  router.get('/google/library', async (req, res) => {
-    const acc = await getAccount(req.user.id, 'google');
-    if (!acc) return res.json({ connected: false, needsReconnect: false, playlists: [], likedVideos: [] });
-    const accessToken = await validGoogleAccessToken(req.user.id);
-    if (!accessToken) return res.status(401).json({ error: 'reconnect_required', connected: true, needsReconnect: true, playlists: [], likedVideos: [] });
+  async function fetchGoogleChannelInfo(accessToken) {
     try {
-      const [plResp, likesResp] = await Promise.all([
-        fetch('https://www.googleapis.com/youtube/v3/playlists?part=snippet,contentDetails,status&mine=true&maxResults=50', {
-          headers: { Authorization: `Bearer ${accessToken}` },
-        }),
-        fetch('https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails&myRating=like&maxResults=50', {
-          headers: { Authorization: `Bearer ${accessToken}` },
-        }),
-      ]);
-      if (plResp.status === 401 || likesResp.status === 401) {
-        await markAccountReconnectRequired(acc, 'Google rejected authorization token. Please reconnect.');
-        return res.status(401).json({ error: 'reconnect_required', connected: true, needsReconnect: true, playlists: [], likedVideos: [] });
+      const resp = await fetch('https://www.googleapis.com/youtube/v3/channels?part=snippet,contentDetails,status&mine=true', {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      if (!resp.ok) {
+        return { channel: null, totalChannels: 0, error: await parseGoogleApiError('channels.list', resp) };
       }
-      const plJson = plResp.ok ? await plResp.json() : { items: [] };
-      const likesJson = likesResp.ok ? await likesResp.json() : { items: [] };
-      res.json({
-        connected: true,
-        needsReconnect: false,
-        playlists: (plJson.items || []).map((p) => ({
-          id: p.id,
-          browseId: `VL${p.id}`,
-          title: p.snippet?.title || 'Untitled',
-          description: p.snippet?.description || '',
-          privacyStatus: p.status?.privacyStatus || 'private',
-          artworkUrl: p.snippet?.thumbnails?.high?.url || p.snippet?.thumbnails?.medium?.url || null,
-          trackCount: Number(p.contentDetails?.itemCount || 0),
-        })),
-        likedVideos: (likesJson.items || []).map((v) => ({
-          videoId: v.id,
-          title: v.snippet?.title || '',
-          artists: [{ name: (v.snippet?.channelTitle || '').replace(/ - Topic$/, ''), id: v.snippet?.channelId || null }],
+      const data = await resp.json();
+      const items = Array.isArray(data.items) ? data.items : [];
+      const first = items[0] || null;
+      const channel = first
+        ? {
+            id: first.id,
+            title: first.snippet?.title || 'YouTube Channel',
+            customUrl: first.snippet?.customUrl || null,
+            thumbnailUrl: first.snippet?.thumbnails?.default?.url || first.snippet?.thumbnails?.medium?.url || null,
+            likesPlaylistId: first.contentDetails?.relatedPlaylists?.likes || null,
+            totalChannels: items.length,
+          }
+        : null;
+      return { channel, totalChannels: items.length, error: null };
+    } catch (err) {
+      console.warn(`[google-youtube] endpoint=channels.list httpStatus=0 category=upstream_network_error message=${JSON.stringify(String(err?.message || err))}`);
+      return {
+        channel: null,
+        totalChannels: 0,
+        error: {
+          httpStatus: 502,
+          category: 'upstream_network_error',
+          reason: 'network_error',
+          message: String(err?.message || err),
+          friendlyMessage: 'Network error while verifying your YouTube channel.',
+        },
+      };
+    }
+  }
+
+  async function fetchVideoDurations(accessToken, videoIds) {
+    const durations = new Map();
+    const snippets = new Map();
+    for (let i = 0; i < videoIds.length; i += 50) {
+      const chunk = videoIds.slice(i, i + 50);
+      try {
+        const vResp = await fetch(
+          `https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails&id=${encodeURIComponent(chunk.join(','))}`,
+          { headers: { Authorization: `Bearer ${accessToken}` } },
+        );
+        if (!vResp.ok) continue;
+        const vData = await vResp.json();
+        for (const v of vData.items || []) {
+          durations.set(v.id, isoDurationToSec(v.contentDetails?.duration));
+          snippets.set(v.id, v.snippet || null);
+        }
+      } catch {
+        // Non-fatal duration/metadata enrichment fallback
+      }
+    }
+    return { durations, snippets };
+  }
+
+  async function fetchGooglePlaylistItemsWithDurations(accessToken, playlistId, maxPages = 25) {
+    const tracks = [];
+    let pageToken = '';
+    for (let page = 0; page < maxPages; page++) {
+      const u = new URL('https://www.googleapis.com/youtube/v3/playlistItems');
+      u.searchParams.set('part', 'snippet,contentDetails,status');
+      u.searchParams.set('playlistId', playlistId);
+      u.searchParams.set('maxResults', '50');
+      if (pageToken) u.searchParams.set('pageToken', pageToken);
+      const resp = await fetch(u, { headers: { Authorization: `Bearer ${accessToken}` } });
+      if (!resp.ok) {
+        return { tracks, error: await parseGoogleApiError('playlistItems.list', resp) };
+      }
+      const data = await resp.json();
+      const pageItems = (data.items || []).filter(
+        (it) => it.contentDetails?.videoId && it.snippet?.title !== 'Deleted video' && it.snippet?.title !== 'Private video',
+      );
+      const videoIds = pageItems.map((it) => it.contentDetails.videoId);
+      const { durations } = videoIds.length ? await fetchVideoDurations(accessToken, videoIds) : { durations: new Map() };
+      for (const it of pageItems) {
+        const vid = it.contentDetails.videoId;
+        const channel = it.snippet?.videoOwnerChannelTitle || it.snippet?.channelTitle || 'YouTube';
+        tracks.push({
+          videoId: vid,
+          title: it.snippet?.title || vid,
+          artists: [{ name: String(channel).replace(/ - Topic$/, ''), id: it.snippet?.videoOwnerChannelId || null }],
           album: null,
-          durationSec: isoDurationToSec(v.contentDetails?.duration),
+          durationSec: durations.get(vid) ?? null,
           explicit: false,
-          thumbnail: v.snippet?.thumbnails?.high?.url || v.snippet?.thumbnails?.medium?.url || null,
+          thumbnail: it.snippet?.thumbnails?.high?.url || it.snippet?.thumbnails?.medium?.url || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
           index: null,
           plays: null,
-        })),
-      });
-    } catch (err) {
-      res.status(502).json({ error: 'youtube_api_error', message: String(err?.message || err) });
-    }
-  });
-
-  router.get('/google/playlists/:id/tracks', async (req, res) => {
-    const acc = await getAccount(req.user.id, 'google');
-    if (!acc) return res.status(401).json({ error: 'google_not_connected' });
-    const accessToken = await validGoogleAccessToken(req.user.id);
-    if (!accessToken) return res.status(401).json({ error: 'reconnect_required', message: 'Reconnect your Google account.' });
-
-    const rawId = decodeURIComponent(req.params.id || '').replace(/^VL/, '').trim();
-    if (!rawId) return res.status(400).json({ error: 'invalid_playlist_id' });
-
-    try {
-      const tracks = [];
-      if (rawId === 'LM' || rawId === 'LL') {
-        let pageToken = '';
-        for (let page = 0; page < 10; page++) {
-          const u = new URL('https://www.googleapis.com/youtube/v3/videos');
-          u.searchParams.set('part', 'snippet,contentDetails');
-          u.searchParams.set('myRating', 'like');
-          u.searchParams.set('maxResults', '50');
-          if (pageToken) u.searchParams.set('pageToken', pageToken);
-          const resp = await fetch(u, { headers: { Authorization: `Bearer ${accessToken}` } });
-          if (resp.status === 401) {
-            await markAccountReconnectRequired(acc, 'Google authorization expired.');
-            return res.status(401).json({ error: 'reconnect_required' });
-          }
-          if (!resp.ok) return res.status(resp.status).json({ error: 'youtube_api_error' });
-          const data = await resp.json();
-          for (const v of data.items || []) {
-            tracks.push({
-              videoId: v.id,
-              title: v.snippet?.title || 'Unknown Title',
-              artists: [{ name: (v.snippet?.channelTitle || 'YouTube').replace(/ - Topic$/, ''), id: v.snippet?.channelId || null }],
-              album: null,
-              durationSec: isoDurationToSec(v.contentDetails?.duration),
-              explicit: false,
-              thumbnail: v.snippet?.thumbnails?.high?.url || v.snippet?.thumbnails?.medium?.url || null,
-              index: null,
-              plays: null,
-            });
-          }
-          pageToken = data.nextPageToken || '';
-          if (!pageToken) break;
-        }
-        return res.json({ playlistId: rawId, tracks, total: tracks.length });
+        });
       }
+      pageToken = data.nextPageToken || '';
+      if (!pageToken) break;
+    }
+    return { tracks, error: null };
+  }
 
-      let pageToken = '';
-      for (let page = 0; page < 10; page++) {
-        const u = new URL('https://www.googleapis.com/youtube/v3/playlistItems');
+  async function fetchAllGooglePlaylists(accessToken, maxPages = 20) {
+    const playlists = [];
+    let pageToken = '';
+    let pagesFetched = 0;
+    try {
+      for (let page = 0; page < maxPages; page++) {
+        const u = new URL('https://www.googleapis.com/youtube/v3/playlists');
         u.searchParams.set('part', 'snippet,contentDetails,status');
-        u.searchParams.set('playlistId', rawId);
+        u.searchParams.set('mine', 'true');
         u.searchParams.set('maxResults', '50');
         if (pageToken) u.searchParams.set('pageToken', pageToken);
         const resp = await fetch(u, { headers: { Authorization: `Bearer ${accessToken}` } });
-        if (resp.status === 401) {
-          await markAccountReconnectRequired(acc, 'Google authorization expired.');
-          return res.status(401).json({ error: 'reconnect_required' });
+        if (!resp.ok) {
+          return {
+            playlists,
+            pagesFetched,
+            error: await parseGoogleApiError('playlists.list', resp),
+          };
         }
-        if (!resp.ok) return res.status(resp.status).json({ error: 'youtube_api_error' });
         const data = await resp.json();
-        const pageItems = (data.items || []).filter((it) => it.contentDetails?.videoId && it.snippet?.title !== 'Deleted video' && it.snippet?.title !== 'Private video');
-        const videoIds = pageItems.map((it) => it.contentDetails.videoId);
-        const durations = new Map();
-        if (videoIds.length) {
-          const vResp = await fetch(`https://www.googleapis.com/youtube/v3/videos?part=contentDetails&id=${encodeURIComponent(videoIds.join(','))}`, {
-            headers: { Authorization: `Bearer ${accessToken}` },
+        pagesFetched++;
+        for (const p of data.items || []) {
+          if (!p?.id) continue;
+          playlists.push({
+            id: p.id,
+            browseId: `VL${p.id}`,
+            title: p.snippet?.title || 'Untitled',
+            description: p.snippet?.description || '',
+            privacyStatus: p.status?.privacyStatus || 'private',
+            artworkUrl: p.snippet?.thumbnails?.high?.url || p.snippet?.thumbnails?.medium?.url || p.snippet?.thumbnails?.default?.url || null,
+            trackCount: Number(p.contentDetails?.itemCount || 0),
           });
-          if (vResp.ok) {
-            const vData = await vResp.json();
-            for (const v of vData.items || []) durations.set(v.id, isoDurationToSec(v.contentDetails?.duration));
-          }
         }
-        for (const it of pageItems) {
-          const vid = it.contentDetails.videoId;
-          const channel = it.snippet?.videoOwnerChannelTitle || it.snippet?.channelTitle || 'YouTube';
+        pageToken = data.nextPageToken || '';
+        if (!pageToken) break;
+      }
+      return { playlists, pagesFetched, error: null };
+    } catch (err) {
+      console.warn(`[google-youtube] endpoint=playlists.list httpStatus=0 category=upstream_network_error message=${JSON.stringify(String(err?.message || err))}`);
+      return {
+        playlists,
+        pagesFetched,
+        error: {
+          httpStatus: 502,
+          category: 'upstream_network_error',
+          reason: 'network_error',
+          message: String(err?.message || err),
+          friendlyMessage: 'Network error while fetching YouTube playlists.',
+        },
+      };
+    }
+  }
+
+  async function fetchGoogleLikedVideos(accessToken, { maxPages = 1, fallbackLikesPlaylistId = null } = {}) {
+    const tracks = [];
+    let pageToken = '';
+    let source = 'videos.myRating';
+    try {
+      for (let page = 0; page < maxPages; page++) {
+        const u = new URL('https://www.googleapis.com/youtube/v3/videos');
+        u.searchParams.set('part', 'snippet,contentDetails');
+        u.searchParams.set('myRating', 'like');
+        u.searchParams.set('maxResults', '50');
+        if (pageToken) u.searchParams.set('pageToken', pageToken);
+        const resp = await fetch(u, { headers: { Authorization: `Bearer ${accessToken}` } });
+        if (!resp.ok) {
+          return {
+            tracks,
+            source,
+            error: await parseGoogleApiError('videos.list(myRating=like)', resp),
+          };
+        }
+        const data = await resp.json();
+        for (const v of data.items || []) {
           tracks.push({
-            videoId: vid,
-            title: it.snippet?.title || vid,
-            artists: [{ name: String(channel).replace(/ - Topic$/, ''), id: it.snippet?.videoOwnerChannelId || null }],
+            videoId: v.id,
+            title: v.snippet?.title || 'Unknown Title',
+            artists: [{ name: (v.snippet?.channelTitle || 'YouTube').replace(/ - Topic$/, ''), id: v.snippet?.channelId || null }],
             album: null,
-            durationSec: durations.get(vid) ?? null,
+            durationSec: isoDurationToSec(v.contentDetails?.duration),
             explicit: false,
-            thumbnail: it.snippet?.thumbnails?.high?.url || it.snippet?.thumbnails?.medium?.url || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+            thumbnail: v.snippet?.thumbnails?.high?.url || v.snippet?.thumbnails?.medium?.url || `https://i.ytimg.com/vi/${v.id}/hqdefault.jpg`,
             index: null,
             plays: null,
           });
@@ -547,10 +782,450 @@ export function createIntegrationsRouter() {
         pageToken = data.nextPageToken || '';
         if (!pageToken) break;
       }
-      res.json({ playlistId: rawId, tracks, total: tracks.length });
+      if (tracks.length === 0 && fallbackLikesPlaylistId) {
+        const llRes = await fetchGooglePlaylistItemsWithDurations(accessToken, fallbackLikesPlaylistId, maxPages);
+        if (!llRes.error && llRes.tracks.length > 0) {
+          return { tracks: llRes.tracks, source: 'playlist.LL', error: null };
+        }
+      }
+      return { tracks, source, error: null };
     } catch (err) {
-      res.status(502).json({ error: 'youtube_api_error', message: String(err?.message || err) });
+      console.warn(`[google-youtube] endpoint=videos.list httpStatus=0 category=upstream_network_error message=${JSON.stringify(String(err?.message || err))}`);
+      return {
+        tracks,
+        source,
+        error: {
+          httpStatus: 502,
+          category: 'upstream_network_error',
+          reason: 'network_error',
+          message: String(err?.message || err),
+          friendlyMessage: 'Network error while fetching YouTube liked videos.',
+        },
+      };
     }
+  }
+
+  router.get('/google/library', async (req, res) => {
+    const acc = await getAccount(req.user.id, 'google');
+    if (!acc) {
+      return res.json({
+        connected: false,
+        needsReconnect: false,
+        hasYoutubeScope: false,
+        status: 'not_connected',
+        channel: null,
+        playlists: [],
+        likedVideos: [],
+        playlistsSection: null,
+        likesSection: null,
+      });
+    }
+
+    const grantedScopes = parseGrantedScopes(acc.scope);
+    const hasYoutubeScope = hasYoutubeReadonlyScope(acc.scope);
+    if (isScopeExplicitlyMissingYoutube(acc.scope)) {
+      console.warn(`[google-youtube] endpoint=google/library httpStatus=403 category=insufficient_permissions grantedScopes=${JSON.stringify(grantedScopes)}`);
+      return res.status(403).json({
+        error: 'insufficient_permissions',
+        category: 'insufficient_permissions',
+        reason: 'insufficientPermissions',
+        httpStatus: 403,
+        message: 'Google login succeeded, but the youtube.readonly permission was not granted. Reauthorize Google and grant "See your YouTube account".',
+        connected: true,
+        needsReconnect: false,
+        hasYoutubeScope: false,
+        grantedScopes,
+        channel: null,
+        playlists: [],
+        likedVideos: [],
+      });
+    }
+
+    const accessToken = await validGoogleAccessToken(req.user.id);
+    if (!accessToken) {
+      return res.status(401).json({
+        error: 'reconnect_required',
+        category: 'expired_authorization',
+        message: 'Google authorization expired or was revoked. Reconnect your Google account.',
+        connected: true,
+        needsReconnect: true,
+        hasYoutubeScope,
+        grantedScopes,
+        channel: null,
+        playlists: [],
+        likedVideos: [],
+      });
+    }
+
+    const channelRes = await fetchGoogleChannelInfo(accessToken);
+    if (channelRes.error?.category === 'expired_authorization') {
+      await markAccountReconnectRequired(acc, channelRes.error.friendlyMessage);
+      return res.status(401).json({
+        error: 'reconnect_required',
+        category: 'expired_authorization',
+        message: channelRes.error.friendlyMessage,
+        connected: true,
+        needsReconnect: true,
+        hasYoutubeScope,
+        grantedScopes,
+        channel: null,
+        playlists: [],
+        likedVideos: [],
+      });
+    }
+
+    const [plRes, likesRes] = await Promise.all([
+      fetchAllGooglePlaylists(accessToken, 20),
+      fetchGoogleLikedVideos(accessToken, { maxPages: 1, fallbackLikesPlaylistId: channelRes.channel?.likesPlaylistId || null }),
+    ]);
+
+    if (plRes.error?.category === 'expired_authorization' || likesRes.error?.category === 'expired_authorization') {
+      await markAccountReconnectRequired(acc, 'Google rejected authorization token. Please reconnect.');
+      return res.status(401).json({
+        error: 'reconnect_required',
+        category: 'expired_authorization',
+        message: 'Google rejected authorization token. Please reconnect.',
+        connected: true,
+        needsReconnect: true,
+        hasYoutubeScope,
+        grantedScopes,
+        channel: channelRes.channel,
+        playlists: [],
+        likedVideos: [],
+      });
+    }
+
+    const playlistsSection = {
+      status: plRes.error ? 'error' : plRes.playlists.length > 0 ? 'ok' : 'empty',
+      total: plRes.playlists.length,
+      pagesFetched: plRes.pagesFetched,
+      error: plRes.error,
+    };
+    const likesSection = {
+      status: likesRes.error ? 'error' : likesRes.tracks.length > 0 ? 'ok' : 'empty',
+      total: likesRes.tracks.length,
+      source: likesRes.source,
+      isGeneralYouTubeLikes: true,
+      caveat: 'YouTube Data API v3 returns YouTube Liked Videos for the authorized channel (which includes general videos alongside music and may differ from YouTube Music audio-only Liked Music).',
+      error: likesRes.error,
+    };
+    const channelSection = {
+      status: channelRes.error ? 'error' : channelRes.channel ? 'ok' : 'empty',
+      totalChannels: channelRes.totalChannels,
+      warning:
+        !channelRes.error && !channelRes.channel
+          ? 'This Google identity has no active YouTube channel. If your playlists live on a Brand Account or separate channel, click Switch Channel to authorize that channel, or import by link / Google Takeout.'
+          : null,
+      error: channelRes.error,
+    };
+
+    const anyOk = playlistsSection.status !== 'error' || likesSection.status !== 'error';
+    const anyErr = playlistsSection.status === 'error' || likesSection.status === 'error' || channelSection.status === 'error';
+    const overallStatus = !anyOk ? 'error' : anyErr ? 'partial' : 'ok';
+
+    const primaryError = channelRes.error || plRes.error || likesRes.error || null;
+    if (overallStatus === 'error' && primaryError) {
+      const httpCode =
+        primaryError.httpStatus && primaryError.httpStatus >= 400 && primaryError.httpStatus < 600
+          ? primaryError.httpStatus
+          : 502;
+      return res.status(httpCode).json({
+        error: primaryError.category,
+        category: primaryError.category,
+        reason: primaryError.reason,
+        httpStatus: primaryError.httpStatus,
+        message: primaryError.friendlyMessage,
+        upstreamMessage: primaryError.message,
+        connected: true,
+        needsReconnect: false,
+        hasYoutubeScope,
+        grantedScopes,
+        status: 'error',
+        channel: channelRes.channel,
+        channelSection,
+        playlistsSection,
+        likesSection,
+        playlists: [],
+        likedVideos: [],
+      });
+    }
+
+    res.json({
+      connected: true,
+      needsReconnect: false,
+      hasYoutubeScope,
+      grantedScopes,
+      status: overallStatus,
+      channel: channelRes.channel,
+      channelSection,
+      playlistsSection,
+      likesSection,
+      playlists: plRes.playlists,
+      likedVideos: likesRes.tracks,
+    });
+  });
+
+  router.get('/google/playlists/:id/tracks', async (req, res) => {
+    const acc = await getAccount(req.user.id, 'google');
+    if (!acc) return res.status(401).json({ error: 'google_not_connected', message: 'Google account is not connected.' });
+    if (isScopeExplicitlyMissingYoutube(acc.scope)) {
+      return res.status(403).json({
+        error: 'insufficient_permissions',
+        category: 'insufficient_permissions',
+        reason: 'insufficientPermissions',
+        message: 'Grant the youtube.readonly permission by reconnecting Google.',
+      });
+    }
+    const accessToken = await validGoogleAccessToken(req.user.id);
+    if (!accessToken) {
+      return res.status(401).json({
+        error: 'reconnect_required',
+        category: 'expired_authorization',
+        message: 'Reconnect your Google account.',
+      });
+    }
+
+    const rawId = decodeURIComponent(req.params.id || '').replace(/^VL/, '').trim();
+    if (!rawId) return res.status(400).json({ error: 'invalid_playlist_id', message: 'Invalid playlist ID.' });
+
+    try {
+      if (rawId === 'LM' || rawId === 'LL') {
+        const ch = await fetchGoogleChannelInfo(accessToken);
+        if (ch.error?.category === 'expired_authorization') {
+          await markAccountReconnectRequired(acc, ch.error.friendlyMessage);
+          return res.status(401).json({ error: 'reconnect_required', category: 'expired_authorization', message: ch.error.friendlyMessage });
+        }
+        const liked = await fetchGoogleLikedVideos(accessToken, {
+          maxPages: 25,
+          fallbackLikesPlaylistId: ch.channel?.likesPlaylistId || (rawId === 'LL' ? 'LL' : null),
+        });
+        if (liked.error) {
+          if (liked.error.category === 'expired_authorization') {
+            await markAccountReconnectRequired(acc, liked.error.friendlyMessage);
+            return res.status(401).json({ error: 'reconnect_required', category: 'expired_authorization', message: liked.error.friendlyMessage });
+          }
+          const code = liked.error.httpStatus >= 400 && liked.error.httpStatus < 600 ? liked.error.httpStatus : 502;
+          return res.status(code).json({
+            error: liked.error.category,
+            category: liked.error.category,
+            reason: liked.error.reason,
+            httpStatus: liked.error.httpStatus,
+            message: liked.error.friendlyMessage,
+            upstreamMessage: liked.error.message,
+          });
+        }
+        return res.json({
+          playlistId: rawId,
+          tracks: liked.tracks,
+          total: liked.tracks.length,
+          source: liked.source,
+          likedScopeNote: 'Includes YouTube Liked Videos returned by YouTube Data API v3 on the authorized channel.',
+        });
+      }
+
+      const itemsRes = await fetchGooglePlaylistItemsWithDurations(accessToken, rawId, 25);
+      if (itemsRes.error) {
+        if (itemsRes.error.category === 'expired_authorization') {
+          await markAccountReconnectRequired(acc, itemsRes.error.friendlyMessage);
+          return res.status(401).json({ error: 'reconnect_required', category: 'expired_authorization', message: itemsRes.error.friendlyMessage });
+        }
+        const code = itemsRes.error.httpStatus >= 400 && itemsRes.error.httpStatus < 600 ? itemsRes.error.httpStatus : 502;
+        return res.status(code).json({
+          error: itemsRes.error.category,
+          category: itemsRes.error.category,
+          reason: itemsRes.error.reason,
+          httpStatus: itemsRes.error.httpStatus,
+          message: itemsRes.error.friendlyMessage,
+          upstreamMessage: itemsRes.error.message,
+        });
+      }
+      res.json({ playlistId: rawId, tracks: itemsRes.tracks, total: itemsRes.tracks.length });
+    } catch (err) {
+      res.status(502).json({
+        error: 'upstream_network_error',
+        category: 'upstream_network_error',
+        message: String(err?.message || err),
+      });
+    }
+  });
+
+  // Authorized alternative: import any public/unlisted/shared YouTube or YTM playlist URL or ID
+  router.post('/google/import-playlist-link', async (req, res) => {
+    const rawInput = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    let rawId = '';
+    try {
+      if (/^https?:\/\//i.test(rawInput)) {
+        const parsed = new URL(rawInput);
+        rawId = (parsed.searchParams.get('list') || '').trim();
+      } else {
+        rawId = rawInput.replace(/^VL/, '').trim();
+      }
+    } catch {
+      rawId = '';
+    }
+    if (!rawId || !/^[A-Za-z0-9_-]{8,140}$/.test(rawId)) {
+      return res.status(400).json({
+        error: 'invalid_playlist_url',
+        message: 'Enter a valid YouTube or YouTube Music playlist URL (?list=...) or playlist ID.',
+      });
+    }
+
+    const acc = await getAccount(req.user.id, 'google');
+    const accessToken = acc && !isScopeExplicitlyMissingYoutube(acc.scope) ? await validGoogleAccessToken(req.user.id) : null;
+    let lastDataApiErr = null;
+
+    if (accessToken) {
+      try {
+        const metaResp = await fetch(
+          `https://www.googleapis.com/youtube/v3/playlists?part=snippet,contentDetails,status&id=${encodeURIComponent(rawId)}`,
+          { headers: { Authorization: `Bearer ${accessToken}` } },
+        );
+        if (metaResp.ok) {
+          const metaData = await metaResp.json();
+          const pl = metaData.items?.[0];
+          const itemsRes = await fetchGooglePlaylistItemsWithDurations(accessToken, rawId, 25);
+          if (!itemsRes.error && itemsRes.tracks.length > 0) {
+            return res.json({
+              ok: true,
+              method: 'youtube_data_api',
+              externalId: rawId,
+              title: pl?.snippet?.title || `YouTube Playlist ${rawId}`,
+              description: pl?.snippet?.description || 'Imported via YouTube Data API v3',
+              artworkUrl: pl?.snippet?.thumbnails?.high?.url || itemsRes.tracks[0]?.thumbnail || null,
+              tracks: itemsRes.tracks,
+            });
+          }
+          if (itemsRes.error) lastDataApiErr = itemsRes.error;
+        } else {
+          lastDataApiErr = await parseGoogleApiError('playlists.list(byId)', metaResp);
+        }
+      } catch {
+        // Fall through cleanly to public/unlisted InnerTube lookup
+      }
+    }
+
+    try {
+      const { Innertube, Platform, UniversalCache } = await import('youtubei.js');
+      Platform.shim.eval = async (data, env) => {
+        const properties = [];
+        if (env.n) properties.push(`n: exportedVars.nFunction(${JSON.stringify(env.n)})`);
+        if (env.sig) properties.push(`sig: exportedVars.sigFunction(${JSON.stringify(env.sig)})`);
+        // eslint-disable-next-line no-new-func
+        return new Function(`${data.output}\nreturn { ${properties.join(', ')} }`)();
+      };
+      const yt = await Innertube.create({ cache: new UniversalCache(false), retrieve_player: false });
+      const pl = await yt.music.getPlaylist(rawId);
+      const tracks = [];
+      let page = pl;
+      for (let i = 0; i < 15 && page; i++) {
+        for (const item of page.items || []) {
+          const vid = item.id || item.video_id;
+          if (!vid || typeof vid !== 'string') continue;
+          const artists = Array.isArray(item.artists) && item.artists.length
+            ? item.artists.map((a) => ({ name: String(a?.name || ''), id: a?.channel_id ?? null })).filter((a) => a.name)
+            : item.author?.name
+              ? [{ name: String(item.author.name).replace(/ - Topic$/, ''), id: item.author?.channel_id ?? null }]
+              : [{ name: 'YouTube Music', id: null }];
+          const thumbs = item.thumbnails || item.thumbnail;
+          const thumbUrl = Array.isArray(thumbs) ? thumbs[0]?.url : thumbs?.contents?.[0]?.url;
+          tracks.push({
+            videoId: vid,
+            title: String(item.title?.text || item.title || vid),
+            artists,
+            album: item.album?.name ? { name: String(item.album.name), id: item.album?.id ?? null } : null,
+            durationSec: typeof item.duration?.seconds === 'number' ? item.duration.seconds : null,
+            explicit: false,
+            thumbnail: thumbUrl || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+            index: null,
+            plays: null,
+          });
+        }
+        if (!page.has_continuation) break;
+        page = await page.getContinuation();
+      }
+      if (!tracks.length) {
+        return res.status(404).json({
+          error: 'playlist_empty_or_private',
+          message: lastDataApiErr?.friendlyMessage || 'No public or unlisted tracks could be loaded from that playlist link. Private playlists require owning the authorized YouTube channel or importing via Google Takeout CSV.',
+        });
+      }
+      const headerThumb = pl?.header?.thumbnail?.contents?.[0]?.url || tracks[0]?.thumbnail || null;
+      return res.json({
+        ok: true,
+        method: 'public_innertube',
+        externalId: rawId,
+        title: String(pl?.header?.title?.text || pl?.header?.title || `YouTube Playlist ${rawId}`),
+        description: String(pl?.header?.description?.text || 'Imported from playlist link'),
+        artworkUrl: headerThumb,
+        tracks,
+      });
+    } catch (err) {
+      return res.status(lastDataApiErr?.httpStatus || 502).json({
+        error: lastDataApiErr?.category || 'playlist_link_import_failed',
+        message:
+          lastDataApiErr?.friendlyMessage ||
+          `Could not load playlist (${String(err?.message || err)}). If the playlist is Private, make it Unlisted temporarily or import it with Google Takeout CSV.`,
+      });
+    }
+  });
+
+  // Google Takeout playlist CSV importer (Takeout/YouTube and YouTube Music/playlists/*.csv)
+  router.post('/google/takeout-playlist', async (req, res) => {
+    const csvText = typeof req.body?.csvText === 'string' ? req.body.csvText : '';
+    const title = typeof req.body?.title === 'string' && req.body.title.trim() ? req.body.title.trim().slice(0, 160) : 'Takeout Playlist';
+    const entries = parseTakeoutPlaylistCsv(csvText);
+    if (!entries.length) {
+      return res.status(400).json({
+        error: 'empty_takeout_playlist',
+        message: 'No YouTube video IDs found in this CSV file. Upload a Takeout YouTube/YouTube Music playlist CSV.',
+      });
+    }
+
+    const acc = await getAccount(req.user.id, 'google');
+    const accessToken = acc && !isScopeExplicitlyMissingYoutube(acc.scope) ? await validGoogleAccessToken(req.user.id) : null;
+    const { durations, snippets } = accessToken
+      ? await fetchVideoDurations(accessToken, entries.map((e) => e.videoId))
+      : { durations: new Map(), snippets: new Map() };
+
+    // Optional oEmbed enrichment for entries missing snippet title when Google Data API isn't available
+    const tracks = [];
+    for (const entry of entries.slice(0, 1000)) {
+      const snip = snippets.get(entry.videoId);
+      let trackTitle = entry.title || snip?.title || '';
+      let artistName = entry.artist || (snip?.channelTitle ? String(snip.channelTitle).replace(/ - Topic$/, '') : '');
+      let thumb = snip?.thumbnails?.high?.url || snip?.thumbnails?.medium?.url || `https://i.ytimg.com/vi/${entry.videoId}/hqdefault.jpg`;
+
+      if (!trackTitle && tracks.length < 40) {
+        try {
+          const oe = await fetch(
+            `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${entry.videoId}`)}&format=json`,
+            { signal: AbortSignal.timeout(2500) },
+          );
+          if (oe.ok) {
+            const oj = await oe.json();
+            trackTitle = oj.title || '';
+            if (!artistName && oj.author_name) artistName = String(oj.author_name).replace(/ - Topic$/, '');
+            if (oj.thumbnail_url) thumb = oj.thumbnail_url;
+          }
+        } catch {
+          // Non-fatal oEmbed lookup
+        }
+      }
+
+      tracks.push({
+        videoId: entry.videoId,
+        title: trackTitle || entry.videoId,
+        artists: [{ name: artistName || 'YouTube Music', id: snip?.channelId || null }],
+        album: null,
+        durationSec: durations.get(entry.videoId) ?? null,
+        explicit: false,
+        thumbnail: thumb,
+        index: null,
+        plays: null,
+      });
+    }
+
+    res.json({ ok: true, title, tracks, total: tracks.length });
   });
 
   // Google Takeout watch-history JSON import (official Takeout export from YouTube / YouTube Music)

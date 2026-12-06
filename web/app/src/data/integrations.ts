@@ -163,3 +163,28 @@ export async function syncLikedTracksToLibrary(tracks: Track[]): Promise<{ ok: b
   await queryClient.invalidateQueries({ queryKey: ['music', 'library'] });
   return result;
 }
+
+export async function importYouTubePlaylistByLink(url: string): Promise<{
+  ok: boolean;
+  method: 'youtube_data_api' | 'public_innertube';
+  externalId: string;
+  title: string;
+  description: string;
+  artworkUrl: string | null;
+  tracks: Track[];
+}> {
+  return apiFetch('/api/integrations/google/import-playlist-link', {
+    method: 'POST',
+    body: JSON.stringify({ url }),
+  });
+}
+
+export async function importGoogleTakeoutPlaylistCsv(
+  title: string,
+  csvText: string,
+): Promise<{ ok: boolean; title: string; tracks: Track[]; total: number }> {
+  return apiFetch('/api/integrations/google/takeout-playlist', {
+    method: 'POST',
+    body: JSON.stringify({ title, csvText }),
+  });
+}

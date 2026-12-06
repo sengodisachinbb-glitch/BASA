@@ -111,9 +111,13 @@ BASA executes Google and Spotify OAuth 2.0 Authorization Code + PKCE (`S256`) ex
    - `GOOGLE_REDIRECT_URI=https://basa-backend-production-04beec12.up.railway.app/api/auth/google/callback`
    - `FRONTEND_URL=https://<your-vercel-domain>`
 
-**Capabilities & API Limits**:
-- Reads user profile (`displayName`, `email`, `avatar`), public/unlisted/private YouTube playlists (`playlists`, `playlistItems`), and liked music/videos (`videos?myRating=like`).
-- Google's public YouTube Data API v3 does **not** expose personal watch-history read or write endpoints; **Import Google Takeout Watch History** (`Settings → YouTube Music` or `/settings`) handles historical playback import cleanly, while live browser play-history reporting remains strictly gated on the optional BASA Companion Extension.
+**Capabilities, Channel Rules & API Limits**:
+- Reads user profile (`displayName`, `email`, `avatar`), active YouTube channel (`channels.list?mine=true`), paginated public/unlisted/private YouTube playlists (`playlists.list?mine=true` + `playlistItems.list`), and channel liked videos (`videos.list?myRating=like` / `playlistItems` for `relatedPlaylists.likes`).
+- **Important Google Cloud Prerequisite**: **YouTube Data API v3 (`youtube.googleapis.com`)** MUST be explicitly enabled under **APIs & Services → Enabled APIs & services** for the same Google Cloud project (`184270219323-...`) owning `GOOGLE_CLIENT_ID`. Otherwise Google Sign-In (`openid profile email`) succeeds while YouTube requests fail with `403 accessNotConfigured`.
+- **Granular Consent & Brand Channel Selection**: Users must leave `"See your YouTube account"` (`youtube.readonly`) checked on the Google consent screen and pick the Google / Brand Account identity that owns their YouTube Music playlists (`prompt=select_account consent` allows switching channels cleanly).
+- **Liked Music vs YouTube Liked Videos**: Google's public YouTube Data API v3 returns YouTube Liked Videos on the authorized channel (which includes general videos alongside music and can differ from YouTube Music's audio-only `LM` auto-playlist).
+- **Authorized Alternatives**: When a playlist belongs to another channel, Google Data API is unavailable, or YouTube Music content is private/restricted, users can use **Import by Playlist Link** (`https://music.youtube.com/playlist?list=...`) or **Import Google Takeout Playlist (CSV)** (`Takeout/YouTube and YouTube Music/playlists/*.csv`) without browser cookies or companion extensions.
+- **Watch History**: YouTube Data API v3 does **not** expose personal watch-history read or write endpoints; **Import Google Takeout Watch History (JSON)** (`Settings → YouTube Music` or `/settings`) imports historical playback cleanly, while live browser play-history reporting remains strictly gated on the optional BASA Companion Extension.
 
 ### 4.2 Spotify Developer Dashboard Setup (OAuth + Library Sync)
 

@@ -256,6 +256,8 @@ describe('BASA 2.0 Unified Backend Integration Suite', () => {
 
     const revokedTokens = [];
     let googleApiShould401 = false;
+    let googleApiMode = 'ok'; // 'ok' | 'api_disabled' | 'partial_likes_403' | 'no_channel'
+    let grantedGoogleScope = 'openid profile email https://www.googleapis.com/auth/youtube.readonly';
 
     globalThis.fetch = async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -264,7 +266,7 @@ describe('BASA 2.0 Unified Backend Integration Suite', () => {
       }
       if (url === 'https://oauth2.googleapis.com/token') {
         return new Response(
-          JSON.stringify({ access_token: 'g_acc_123', refresh_token: 'g_ref_456', expires_in: 3600, scope: 'openid profile email https://www.googleapis.com/auth/youtube.readonly' }),
+          JSON.stringify({ access_token: 'g_acc_123', refresh_token: 'g_ref_456', expires_in: 3600, scope: grantedGoogleScope }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
@@ -274,10 +276,72 @@ describe('BASA 2.0 Unified Backend Integration Suite', () => {
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
-      if (url.startsWith('https://www.googleapis.com/youtube/v3/playlists')) {
+      if (url.startsWith('https://www.googleapis.com/youtube/v3/channels')) {
         if (googleApiShould401) return new Response(JSON.stringify({ error: { code: 401 } }), { status: 401 });
+        if (googleApiMode === 'api_disabled') {
+          return new Response(
+            JSON.stringify({ error: { code: 403, message: 'YouTube Data API v3 has not been used in project 123 or it is disabled.', errors: [{ reason: 'accessNotConfigured' }] } }),
+            { status: 403, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (googleApiMode === 'no_channel') {
+          return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
         return new Response(
           JSON.stringify({
+            items: [
+              {
+                id: 'UC_TEST_1',
+                snippet: { title: 'Test Music Channel', customUrl: '@testmusic', thumbnails: { default: { url: 'https://example.com/ch.jpg' } } },
+                contentDetails: { relatedPlaylists: { likes: 'LL_TEST_1' } },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.startsWith('https://www.googleapis.com/youtube/v3/playlists')) {
+        if (googleApiShould401) return new Response(JSON.stringify({ error: { code: 401 } }), { status: 401 });
+        if (googleApiMode === 'api_disabled') {
+          return new Response(
+            JSON.stringify({ error: { code: 403, message: 'YouTube Data API v3 disabled.', errors: [{ reason: 'accessNotConfigured' }] } }),
+            { status: 403, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        const parsed = new URL(url);
+        if (parsed.searchParams.get('id') === 'PL_LINK_1') {
+          return new Response(
+            JSON.stringify({
+              items: [
+                {
+                  id: 'PL_LINK_1',
+                  snippet: { title: 'preeeeeeee', description: 'Link imported playlist', thumbnails: { high: { url: 'https://example.com/pree.jpg' } } },
+                  status: { privacyStatus: 'unlisted' },
+                  contentDetails: { itemCount: 2 },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (parsed.searchParams.get('pageToken') === 'page_2_tok') {
+          return new Response(
+            JSON.stringify({
+              items: [
+                {
+                  id: 'PL_PREE_2',
+                  snippet: { title: 'preeeeeeee', description: 'Second page personal playlist', thumbnails: { high: { url: 'https://example.com/pree.jpg' } } },
+                  status: { privacyStatus: 'private' },
+                  contentDetails: { itemCount: 2 },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            nextPageToken: 'page_2_tok',
             items: [
               {
                 id: 'PL_PRIV_1',
@@ -294,15 +358,28 @@ describe('BASA 2.0 Unified Backend Integration Suite', () => {
         return new Response(
           JSON.stringify({
             items: [
-              { contentDetails: { videoId: 'vidAlpha0001' }, snippet: { title: 'First Track', videoOwnerChannelTitle: 'Artist One - Topic' } },
-              { contentDetails: { videoId: 'vidBeta00002' }, snippet: { title: 'Second Track', videoOwnerChannelTitle: 'Artist Two - Topic' } },
+              { contentDetails: { videoId: 'vidAlpha001' }, snippet: { title: 'First Track', videoOwnerChannelTitle: 'Artist One - Topic' } },
+              { contentDetails: { videoId: 'vidBeta0002' }, snippet: { title: 'Second Track', videoOwnerChannelTitle: 'Artist Two - Topic' } },
             ],
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
       if (url.startsWith('https://www.googleapis.com/youtube/v3/videos')) {
+        if (googleApiShould401) return new Response(JSON.stringify({ error: { code: 401 } }), { status: 401 });
+        if (googleApiMode === 'api_disabled') {
+          return new Response(
+            JSON.stringify({ error: { code: 403, message: 'YouTube Data API v3 disabled.', errors: [{ reason: 'accessNotConfigured' }] } }),
+            { status: 403, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
         if (url.includes('myRating=like')) {
+          if (googleApiMode === 'partial_likes_403') {
+            return new Response(
+              JSON.stringify({ error: { code: 403, message: 'Insufficient permissions for liked videos.', errors: [{ reason: 'insufficientPermissions' }] } }),
+              { status: 403, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
           return new Response(
             JSON.stringify({
               items: [
@@ -315,8 +392,8 @@ describe('BASA 2.0 Unified Backend Integration Suite', () => {
         return new Response(
           JSON.stringify({
             items: [
-              { id: 'vidAlpha0001', contentDetails: { duration: 'PT3M20S' } },
-              { id: 'vidBeta00002', contentDetails: { duration: 'PT4M05S' } },
+              { id: 'vidAlpha001', snippet: { title: 'Takeout Track Alpha', channelTitle: 'Takeout Artist - Topic' }, contentDetails: { duration: 'PT3M20S' } },
+              { id: 'vidBeta0002', snippet: { title: 'Takeout Track Beta', channelTitle: 'Takeout Artist 2 - Topic' }, contentDetails: { duration: 'PT4M05S' } },
             ],
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
@@ -425,9 +502,64 @@ describe('BASA 2.0 Unified Backend Integration Suite', () => {
       assert.equal('encrypted_tokens' in gStatus.accounts.google, false);
 
       const gLib = await fetch(`${baseUrl}/api/integrations/google/library`, { headers: authHeaders }).then((r) => r.json());
+      assert.equal(gLib.status, 'ok');
+      assert.equal(gLib.hasYoutubeScope, true);
+      assert.equal(gLib.channel.id, 'UC_TEST_1');
+      assert.equal(gLib.channel.title, 'Test Music Channel');
+      assert.equal(gLib.playlists.length, 2, 'Should paginate across nextPageToken without truncating');
       assert.equal(gLib.playlists[0].id, 'PL_PRIV_1');
       assert.equal(gLib.playlists[0].privacyStatus, 'private');
+      assert.equal(gLib.playlists[1].title, 'preeeeeeee');
       assert.equal(gLib.likedVideos[0].durationSec, 225);
+      assert.equal(gLib.likesSection.isGeneralYouTubeLikes, true);
+
+      // 3b. Verify upstream error handling: api_disabled never hides as empty playlists: []
+      googleApiMode = 'api_disabled';
+      const disabledRes = await fetch(`${baseUrl}/api/integrations/google/library`, { headers: authHeaders });
+      assert.equal(disabledRes.status, 403);
+      const disabledJson = await disabledRes.json();
+      assert.equal(disabledJson.category, 'api_disabled');
+      assert.equal(disabledJson.reason, 'accessNotConfigured');
+
+      // 3c. Verify partial library retrieval: playlists still return when liked videos call fails
+      googleApiMode = 'partial_likes_403';
+      const partialRes = await fetch(`${baseUrl}/api/integrations/google/library`, { headers: authHeaders });
+      assert.equal(partialRes.status, 200);
+      const partialJson = await partialRes.json();
+      assert.equal(partialJson.status, 'partial');
+      assert.equal(partialJson.playlists.length, 2);
+      assert.equal(partialJson.likesSection.status, 'error');
+      assert.equal(partialJson.likesSection.error.category, 'insufficient_permissions');
+
+      // 3d. Verify empty YouTube channel warning when Google profile has 0 YouTube channels
+      googleApiMode = 'no_channel';
+      const noChanRes = await fetch(`${baseUrl}/api/integrations/google/library`, { headers: authHeaders }).then((r) => r.json());
+      assert.equal(noChanRes.channel, null);
+      assert.match(noChanRes.channelSection.warning || '', /no active YouTube channel/i);
+      googleApiMode = 'ok';
+
+      // 3e. Verify authorized playlist link importer & Google Takeout CSV playlist importer
+      const linkImport = await fetch(`${baseUrl}/api/integrations/google/import-playlist-link`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ url: 'https://music.youtube.com/playlist?list=PL_LINK_1' }),
+      }).then((r) => r.json());
+      assert.equal(linkImport.ok, true);
+      assert.equal(linkImport.title, 'preeeeeeee');
+      assert.equal(linkImport.tracks.length, 2);
+
+      const takeoutCsv = await fetch(`${baseUrl}/api/integrations/google/takeout-playlist`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          title: 'preeeeeeee',
+          csvText: 'Video ID,Playlist video creation timestamp\nvidAlpha001,2026-01-01T00:00:00Z\nvidBeta0002,2026-01-02T00:00:00Z\n',
+        }),
+      }).then((r) => r.json());
+      assert.equal(takeoutCsv.ok, true);
+      assert.equal(takeoutCsv.total, 2);
+      assert.equal(takeoutCsv.tracks[0].title, 'Takeout Track Alpha');
+      assert.equal(takeoutCsv.tracks[0].durationSec, 200);
 
       const gPlTracks = await fetch(`${baseUrl}/api/integrations/google/playlists/PL_PRIV_1/tracks`, { headers: authHeaders }).then((r) => r.json());
       assert.equal(gPlTracks.tracks.length, 2);
@@ -451,8 +583,8 @@ describe('BASA 2.0 Unified Backend Integration Suite', () => {
 
       const loadedSynced = await fetch(`${baseUrl}/api/library/playlists/${sync1.playlist.id}`, { headers: authHeaders }).then((r) => r.json());
       assert.equal(loadedSynced.playlist.tracks.length, 2);
-      assert.equal(loadedSynced.playlist.tracks[0].videoId, 'vidBeta00002');
-      assert.equal(loadedSynced.playlist.tracks[1].videoId, 'vidAlpha0001');
+      assert.equal(loadedSynced.playlist.tracks[0].videoId, 'vidBeta0002');
+      assert.equal(loadedSynced.playlist.tracks[1].videoId, 'vidAlpha001');
 
       // Batch likes sync
       const likesSync = await fetch(`${baseUrl}/api/library/likes/batch`, {
@@ -461,6 +593,25 @@ describe('BASA 2.0 Unified Backend Integration Suite', () => {
         body: JSON.stringify({ tracks: gLib.likedVideos }),
       }).then((r) => r.json());
       assert.equal(likesSync.added, 1);
+
+      // 3f. Verify explicit rejection when Google consent omits youtube.readonly scope, then reauthorize
+      grantedGoogleScope = 'openid profile email';
+      const gAuthNoYt = await fetch(`${baseUrl}/api/integrations/google/auth-url?returnTo=/settings/youtube`, { headers: authHeaders }).then((r) => r.json());
+      const noYtState = new URL(gAuthNoYt.url).searchParams.get('state');
+      await fetch(`${baseUrl}/api/auth/google/callback?code=c2&state=${encodeURIComponent(noYtState)}`, { redirect: 'manual' });
+      const noScopeLib = await fetch(`${baseUrl}/api/integrations/google/library`, { headers: authHeaders });
+      assert.equal(noScopeLib.status, 403);
+      const noScopeJson = await noScopeLib.json();
+      assert.equal(noScopeJson.category, 'insufficient_permissions');
+      assert.equal(noScopeJson.hasYoutubeScope, false);
+
+      grantedGoogleScope = 'openid profile email https://www.googleapis.com/auth/youtube.readonly';
+      const reauthResp = await fetch(`${baseUrl}/api/integrations/google/auth-url?returnTo=/settings/youtube`, { headers: authHeaders }).then((r) => r.json());
+      const reauthState = new URL(reauthResp.url).searchParams.get('state');
+      await fetch(`${baseUrl}/api/auth/google/callback?code=c3&state=${encodeURIComponent(reauthState)}`, { redirect: 'manual' });
+      const restoredLib = await fetch(`${baseUrl}/api/integrations/google/library`, { headers: authHeaders }).then((r) => r.json());
+      assert.equal(restoredLib.hasYoutubeScope, true);
+      assert.equal(restoredLib.playlists.length, 2);
 
       // 4. Expired/revoked Google token -> marks needsReconnect: true
       googleApiShould401 = true;

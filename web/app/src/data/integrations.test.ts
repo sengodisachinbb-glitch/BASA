@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { IntegrationsStatusResponse } from './integrations';
 import { getProviderConnectionState, providerStateLabel } from './integrations';
 import type { Track } from './music/types';
+import { ApiError } from '@/lib/apiClient';
 import { clearSessionToken, getSessionToken, setSessionToken } from '@/lib/runtimeUrls';
 
 const mockSearchSongs = vi.fn<(...args: [string]) => Promise<Track[]>>();
@@ -162,5 +163,23 @@ describe('Spotify track formatting and TrackMatcher ISRC fallback', () => {
       isrc: 'NOPE00000000',
     });
     expect(missing).toBeNull();
+  });
+
+  it('captures structured upstream Google API diagnostics in ApiError', () => {
+    const err = new ApiError(
+      'YouTube Data API v3 is disabled for this Google Cloud OAuth project.',
+      403,
+      {
+        error: 'api_disabled',
+        category: 'api_disabled',
+        reason: 'accessNotConfigured',
+        upstreamMessage: 'YouTube Data API v3 has not been used in project 123',
+      },
+    );
+    expect(err instanceof Error).toBe(true);
+    expect(err.status).toBe(403);
+    expect(err.category).toBe('api_disabled');
+    expect(err.reason).toBe('accessNotConfigured');
+    expect(err.upstreamMessage).toContain('has not been used in project');
   });
 });
