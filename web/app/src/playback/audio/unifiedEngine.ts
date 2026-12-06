@@ -1,4 +1,5 @@
 import type { DetectedExtension } from '@basa/shared/bridge';
+import type { Track } from '@/data/music/types';
 import { getBridge } from '@/extension/bridge';
 import { extensionQueryKey } from '@/extension/useExtension';
 import { queryClient } from '@/lib/queryClient';
@@ -13,6 +14,7 @@ import { trackLog } from '../trackLog';
 import { analyzeTrackBlob } from './automix';
 import { dspEngine } from './dspChain';
 import { useNerdStats } from './nerdStats';
+import { resolveAlternativeSource } from './sourceResolver';
 
 function isExtensionYouTubeReady(): boolean {
   const ext = queryClient.getQueryData<DetectedExtension | null>(extensionQueryKey);
@@ -72,7 +74,7 @@ export class UnifiedAudioEngine {
     }
   }
 
-  async load(videoId: string, opts: { startSec?: number; autoplay?: boolean } = {}): Promise<LoadedTrack> {
+  async load(videoId: string, opts: { startSec?: number; autoplay?: boolean; track?: Track } = {}): Promise<LoadedTrack> {
     const startSec = opts.startSec ?? 0;
     const autoplay = opts.autoplay ?? true;
     const seq = ++this.loadSeq;
@@ -121,7 +123,19 @@ export class UnifiedAudioEngine {
       return this.loadNonYoutube(videoId, startSec, autoplay, seq);
     }
 
-    // 3. Standard YouTube ID with companion extension available: try SABR/Shaka first, fallback to backend stream on failure
+    // 3. Standard YouTube ID: check BitChord lossless Addon upgrade when LOSSLESS is requested
+    const quality = activeAudioQuality();
+    if (opts.track && quality === 'LOSSLESS') {
+      const losslessAlt = await resolveAlternativeSource(opts.track, { quality, losslessOnly: true }).catch(() => null);
+      if (seq !== this.loadSeq) throw new SupersededError();
+      if (losslessAlt) {
+        trackLog.i(`lossless upgrade: ${losslessAlt.sourceName} (${losslessAlt.format ?? 'lossless'})`, videoId);
+        await this.ytEngine.stop().catch(() => {});
+        return this.loadNonYoutube(losslessAlt.videoId, startSec, autoplay, seq, opts.track);
+      }
+    }
+
+    // 4. Companion extension available: try SABR/Shaka first, fallback to backend stream on failure
     if (isExtensionYouTubeReady()) {
       try {
         await this.stopDirect();
@@ -148,13 +162,13 @@ export class UnifiedAudioEngine {
       }
     }
 
-    // 4. Built-in BASA Server YouTube stream (works seamlessly in any browser without extension)
+    // 5. Built-in BASA Server YouTube stream with BitChord SourceResolver fallback
     await this.ytEngine.stop().catch(() => {});
     if (seq !== this.loadSeq) throw new SupersededError();
-    return this.loadYoutubeViaBackend(videoId, startSec, autoplay, seq);
+    return this.loadYoutubeViaBackend(videoId, startSec, autoplay, seq, opts.track);
   }
 
-  private async loadNonYoutube(videoId: string, startSec: number, autoplay: boolean, seq: number): Promise<LoadedTrack> {
+  private async loadNonYoutube(videoId: string, startSec: number, autoplay: boolean, seq: number, trackMeta?: Track): Promise<LoadedTrack> {
     await this.stopDirect();
     this.currentVideoId = videoId;
     const streamPath = resolveStreamPathForTrack({ videoId });
@@ -256,10 +270,10 @@ export class UnifiedAudioEngine {
       return this.loadDirectMediaUrl(videoId, streamPath, {
         startSec,
         autoplay,
-        title: '',
-        author: '',
-        durationSec: 0,
-        thumbnails: [],
+        title: trackMeta?.title ?? '',
+        author: trackMeta?.artists.map((a) => a.name).join(', ') ?? '',
+        durationSec: trackMeta?.durationSec ?? 0,
+        thumbnails: trackMeta?.thumbnail ? [{ url: trackMeta.thumbnail, width: 512, height: 512 }] : [],
         formatLabel: `JioSaavn AAC ${kbps}kbps`,
       });
     } else if (videoId.startsWith('webdav:')) {
@@ -281,61 +295,144 @@ export class UnifiedAudioEngine {
     return this.loadDirectMediaUrl(videoId, streamPath, {
       startSec,
       autoplay,
-      title: '',
-      author: '',
-      durationSec: 0,
-      thumbnails: [],
+      title: trackMeta?.title ?? '',
+      author: trackMeta?.artists.map((a) => a.name).join(', ') ?? '',
+      durationSec: trackMeta?.durationSec ?? 0,
+      thumbnails: trackMeta?.thumbnail ? [{ url: trackMeta.thumbnail, width: 512, height: 512 }] : [],
       formatLabel: videoId.startsWith('local:') ? 'Local Audio' : videoId.startsWith('saavn:') ? 'JioSaavn AAC 320kbps' : 'External Source',
     });
   }
 
-  private async loadYoutubeViaBackend(videoId: string, startSec: number, autoplay: boolean, seq: number): Promise<LoadedTrack> {
+  private async tryFallbackSource(
+    videoId: string,
+    startSec: number,
+    autoplay: boolean,
+    seq: number,
+    trackMeta: Track | undefined,
+    quality: ReturnType<typeof activeAudioQuality>,
+    reason: string,
+  ): Promise<LoadedTrack | null> {
+    if (!trackMeta) return null;
+    const alt = await resolveAlternativeSource(trackMeta, { quality, losslessOnly: false }).catch(() => null);
+    if (seq !== this.loadSeq) throw new SupersededError();
+    if (!alt) return null;
+    trackLog.w(`YouTube stream fallback -> ${alt.sourceName} (${reason})`, videoId);
+    return this.loadNonYoutube(alt.videoId, startSec, autoplay, seq, trackMeta);
+  }
+
+  private async loadYoutubeViaBackend(
+    videoId: string,
+    startSec: number,
+    autoplay: boolean,
+    seq: number,
+    trackMeta?: Track,
+  ): Promise<LoadedTrack> {
     await this.stopDirect();
     this.currentVideoId = videoId;
     const quality = activeAudioQuality();
 
     let info: StreamInfoJson | null = null;
+    let infoFailureReason: string | null = null;
     try {
       const resp = await fetch(apiUrl(`/api/ytmusic/stream-info/${encodeURIComponent(videoId)}?quality=${encodeURIComponent(quality)}`), {
         credentials: 'include',
       });
-      if (resp.ok) info = (await resp.json()) as StreamInfoJson;
-    } catch {
-      // Still attempt direct stream URL
+      if (resp.ok) {
+        info = (await resp.json()) as StreamInfoJson;
+      } else {
+        const errJson = (await resp.json().catch(() => null)) as { error?: string; message?: string } | null;
+        infoFailureReason = errJson?.message || `HTTP ${resp.status}`;
+      }
+    } catch (err) {
+      infoFailureReason = err instanceof Error ? err.message : 'Network error';
     }
     if (seq !== this.loadSeq) throw new SupersededError();
 
-    const streamUrl = apiUrl(info?.streamPath || `/api/ytmusic/stream/${encodeURIComponent(videoId)}?quality=${encodeURIComponent(quality)}`);
-    const loudness = typeof info?.loudnessDb === 'number' ? info.loudnessDb : null;
-    dspEngine.setTrackLoudnessDb(loudness);
+    if (!info && infoFailureReason) {
+      const fallbackLoaded = await this.tryFallbackSource(videoId, startSec, autoplay, seq, trackMeta, quality, infoFailureReason);
+      if (fallbackLoaded) return fallbackLoaded;
+      throw new Error(`Audio stream failed to load (${infoFailureReason})`);
+    }
 
-    useNerdStats.getState().updateStats({
-      activeSource: 'youtube',
-      transportMode: 'backend-stream',
-      client: info?.client || 'BASA_SERVER',
-      container: info?.mimeType || 'audio/webm',
-      codec: info?.fullMimeType || info?.mimeType || 'opus',
-      bitrateKbps: info?.bitrateKbps ?? null,
-      sampleRateHz: info?.sampleRate ?? 48000,
-      outputSampleRateHz: dspEngine.getContext()?.sampleRate ?? 48000,
-      bitDepth: null,
-      channels: info?.channels ?? 2,
-      lossless: false,
-      loudnessDb: loudness,
+    const buildAttempt = (extraQuery = '') => ({
+      streamUrl: apiUrl(
+        `${info?.streamPath || `/api/ytmusic/stream/${encodeURIComponent(videoId)}?quality=${encodeURIComponent(quality)}`}${extraQuery}`,
+      ),
+      loudness: typeof info?.loudnessDb === 'number' ? info.loudnessDb : null,
     });
 
-    trackLog.i(`stream: ${info?.client ?? 'SERVER'} ${info?.itag ?? ''} ${info?.mimeType ?? ''} ${info?.bitrateKbps ?? '?'}kbps`, videoId);
+    const applyTelemetry = (resolvedInfo: StreamInfoJson | null) => {
+      const loudness = typeof resolvedInfo?.loudnessDb === 'number' ? resolvedInfo.loudnessDb : null;
+      dspEngine.setTrackLoudnessDb(loudness);
+      useNerdStats.getState().updateStats({
+        activeSource: 'youtube',
+        transportMode: 'backend-stream',
+        client: resolvedInfo?.client || 'BASA_SERVER',
+        container: resolvedInfo?.mimeType || 'audio/webm',
+        codec: resolvedInfo?.fullMimeType || resolvedInfo?.mimeType || 'opus',
+        bitrateKbps: resolvedInfo?.bitrateKbps ?? null,
+        sampleRateHz: resolvedInfo?.sampleRate ?? 48000,
+        outputSampleRateHz: dspEngine.getContext()?.sampleRate ?? 48000,
+        bitDepth: null,
+        channels: resolvedInfo?.channels ?? 2,
+        lossless: false,
+        loudnessDb: loudness,
+      });
+      trackLog.i(`stream: ${resolvedInfo?.client ?? 'SERVER'} ${resolvedInfo?.itag ?? ''} ${resolvedInfo?.mimeType ?? ''} ${resolvedInfo?.bitrateKbps ?? '?'}kbps`, videoId);
+    };
 
-    return this.loadDirectMediaUrl(videoId, streamUrl, {
-      startSec,
-      autoplay,
-      title: info?.title ?? '',
-      author: info?.author ?? '',
-      durationSec: info?.durationSec ?? 0,
-      thumbnails: info?.thumbnails ?? [],
-      formatLabel: `${info?.client ?? 'SERVER'} ${info?.itag ?? ''} ${info?.mimeType ?? ''} ${info?.bitrateKbps ?? ''}kbps`.trim(),
-      loudnessDb: loudness,
-    });
+    applyTelemetry(info);
+    const primary = buildAttempt();
+
+    try {
+      return await this.loadDirectMediaUrl(videoId, primary.streamUrl, {
+        startSec,
+        autoplay,
+        title: info?.title ?? trackMeta?.title ?? '',
+        author: info?.author ?? trackMeta?.artists.map((a) => a.name).join(', ') ?? '',
+        durationSec: info?.durationSec ?? trackMeta?.durationSec ?? 0,
+        thumbnails: info?.thumbnails ?? [],
+        formatLabel: `${info?.client ?? 'SERVER'} ${info?.itag ?? ''} ${info?.mimeType ?? ''} ${info?.bitrateKbps ?? ''}kbps`.trim(),
+        loudnessDb: primary.loudness,
+      });
+    } catch (firstErr) {
+      if (firstErr instanceof SupersededError || seq !== this.loadSeq) throw firstErr;
+      const errMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+
+      // Force backend client rotation excluding failed client once before falling back across sources
+      try {
+        const excludeParam = info?.client ? `&exclude=${encodeURIComponent(info.client)}` : '';
+        const retryResp = await fetch(
+          apiUrl(`/api/ytmusic/stream-info/${encodeURIComponent(videoId)}?quality=${encodeURIComponent(quality)}&bust=1${excludeParam}`),
+          { credentials: 'include' },
+        );
+        if (seq !== this.loadSeq) throw new SupersededError();
+        if (retryResp.ok) {
+          info = (await retryResp.json()) as StreamInfoJson;
+          applyTelemetry(info);
+          return await this.loadDirectMediaUrl(
+            videoId,
+            apiUrl(`${info.streamPath || `/api/ytmusic/stream/${encodeURIComponent(videoId)}?quality=${encodeURIComponent(quality)}`}&bust=1${excludeParam}`),
+            {
+              startSec,
+              autoplay,
+              title: info.title ?? trackMeta?.title ?? '',
+              author: info.author ?? trackMeta?.artists.map((a) => a.name).join(', ') ?? '',
+              durationSec: info.durationSec ?? trackMeta?.durationSec ?? 0,
+              thumbnails: info.thumbnails ?? [],
+              formatLabel: `${info.client ?? 'SERVER'} ${info.itag ?? ''} ${info.mimeType ?? ''} ${info.bitrateKbps ?? ''}kbps`.trim(),
+              loudnessDb: typeof info.loudnessDb === 'number' ? info.loudnessDb : null,
+            },
+          );
+        }
+      } catch (retryErr) {
+        if (retryErr instanceof SupersededError || seq !== this.loadSeq) throw retryErr;
+      }
+
+      const fallbackLoaded = await this.tryFallbackSource(videoId, startSec, autoplay, seq, trackMeta, quality, errMsg);
+      if (fallbackLoaded) return fallbackLoaded;
+      throw firstErr;
+    }
   }
 
   private async loadDirectMediaUrl(
@@ -415,7 +512,7 @@ export class UnifiedAudioEngine {
     const vid = this.currentVideoId;
     if (!vid || !isStandardYouTubeId(vid)) return null;
     try {
-      const infoResp = await fetch(`/api/ytmusic/stream-info/${encodeURIComponent(vid)}?mode=video`, {
+      const infoResp = await fetch(apiUrl(`/api/ytmusic/stream-info/${encodeURIComponent(vid)}?mode=video`), {
         credentials: 'include',
       });
       if (!infoResp.ok) return null;

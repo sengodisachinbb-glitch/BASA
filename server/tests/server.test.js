@@ -815,4 +815,38 @@ describe('BASA 2.0 Unified Backend Integration Suite', () => {
       config.spotify.clientSecret = prevSpotifySecret;
     }
   });
+
+  it('ranks non-DRC Opus/AAC formats, matches per-client headers, and validates stream params', async () => {
+    const { AUDIO_CLIENT_ORDER, buildClientFetchHeaders, rankAudioFormats } = await import('../routes/ytmusic.js');
+    assert.ok(AUDIO_CLIENT_ORDER.includes('VISIONOS'));
+    assert.ok(AUDIO_CLIENT_ORDER.includes('IOS'));
+    assert.ok(AUDIO_CLIENT_ORDER.includes('ANDROID_VR'));
+
+    const visionHeaders = buildClientFetchHeaders('VISIONOS', 'bytes=0-63');
+    assert.equal(visionHeaders.Origin, undefined);
+    assert.equal(visionHeaders.Referer, undefined);
+    assert.equal(visionHeaders.Range, 'bytes=0-63');
+
+    const iosHeaders = buildClientFetchHeaders('IOS', 'bytes=0-63');
+    assert.match(iosHeaders['User-Agent'] || '', /youtube/i);
+    assert.equal(iosHeaders.Origin, undefined);
+
+    const sampleFormats = [
+      { itag: 251, has_audio: true, has_video: false, mime_type: 'audio/webm; codecs="opus"', bitrate: 140_000, is_drc: true, url: 'https://cdn/251drc' },
+      { itag: 140, has_audio: true, has_video: false, mime_type: 'audio/mp4; codecs="mp4a.40.2"', bitrate: 130_000, is_drc: false, url: 'https://cdn/140' },
+      { itag: 251, has_audio: true, has_video: false, mime_type: 'audio/webm; codecs="opus"', bitrate: 160_000, is_drc: false, url: 'https://cdn/251' },
+    ];
+    const rankedHigh = rankAudioFormats(sampleFormats, 'HIGH');
+    assert.equal(rankedHigh[0].itag, 251);
+    assert.equal(rankedHigh[0].is_drc, false);
+    assert.equal(rankedHigh[1].itag, 140);
+
+    const rankedLow = rankAudioFormats(sampleFormats, 'LOW');
+    assert.equal(rankedLow[0].itag, 140);
+
+    const badInfo = await fetch(`${baseUrl}/api/ytmusic/stream-info/invalid-id`);
+    assert.equal(badInfo.status, 400);
+    const badStream = await fetch(`${baseUrl}/api/ytmusic/stream/invalid-id`);
+    assert.equal(badStream.status, 400);
+  });
 });

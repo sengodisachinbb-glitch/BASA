@@ -523,7 +523,7 @@ async function startAt(at: number, { startSec = 0, auto = false, autoplay = true
     all[1 - active]!.engine.stop().catch(() => {});
     deck.gain = 1;
     applyVolumes();
-    const track = await deck.engine.load(entry.track.videoId, { startSec, autoplay });
+    const track = await deck.engine.load(entry.track.videoId, { startSec, autoplay, track: entry.track });
     if (token !== loadToken) return;
     applyTrack(track, entry.track);
     if (!autoplay) usePlayer.setState({ status: 'paused' });
@@ -724,7 +724,7 @@ function maybePrearmNext(front: Deck) {
   prearm = record;
   back.gain = 1;
   back.engine
-    .load(entry.track.videoId, { startSec: 0, autoplay: false })
+    .load(entry.track.videoId, { startSec: 0, autoplay: false, track: entry.track })
     .then(() => {
       if (prearm === record && loadToken === token) {
         record.ready = true;
@@ -819,7 +819,7 @@ function maybeCrossfade() {
   trackLog.i(`${tPlan.style} transition over ${Math.round(remaining)}s (${tPlan.reason})`, entry.track.videoId);
 
   back.engine
-    .load(entry.track.videoId, { startSec: tPlan.incomingCueSec || 0, autoplay: true })
+    .load(entry.track.videoId, { startSec: tPlan.incomingCueSec || 0, autoplay: true, track: entry.track })
     .then((track) => {
       if (!fade || fade.token !== token || !decks) return;
       fade.pending = false;

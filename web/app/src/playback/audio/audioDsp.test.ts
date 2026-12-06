@@ -11,6 +11,7 @@ import { alignTempoOctave, analyzePcmSamples, evaluateTransitionCurve, planTrans
 import { isTrulyLossless, qualityTierLabel } from './nerdStats';
 import { DEFAULT_APP_SETTINGS } from '@/state/appSettings';
 import { apiUrl, partyServerOrigin } from '@/lib/runtimeUrls';
+import { buildMatchTargetFromTrack, selectBestSourceCandidate } from './sourceResolver';
 
 const track = (id: string, title = id, albumId: string | null = null, index: number | null = null): Track => ({
   videoId: id,
@@ -147,5 +148,68 @@ describe('NerdStats & Source Defaults Parity', () => {
     expect(apiUrl('/api/health')).toBe('/api/health');
     expect(apiUrl('https://cdn.example.com/audio.flac')).toBe('https://cdn.example.com/audio.flac');
     expect(partyServerOrigin()).not.toContain('localhost:3000');
+  });
+
+  it('selects strict BitChord SourceResolver upgrades and fallback candidates without matching wrong versions', () => {
+    const targetTrack: Track = {
+      videoId: 'fHI8X4OXluQ',
+      title: 'Blinding Lights',
+      artists: [{ name: 'The Weeknd', id: null }],
+      album: { name: 'After Hours', id: null },
+      durationSec: 200,
+      explicit: false,
+      thumbnail: null,
+      index: null,
+      plays: null,
+    };
+    const target = buildMatchTargetFromTrack(targetTrack);
+
+    const rows = [
+      {
+        sourceKind: 'jiosaavn',
+        sourceName: 'JioSaavn',
+        videoId: 'saavn:remix-1',
+        title: 'Blinding Lights (Remix)',
+        artists: [{ name: 'The Weeknd' }],
+        album: { name: 'After Hours' },
+        durationSec: 200,
+        format: 'AAC / MP4',
+        audioQuality: 'High Quality (320kbps AAC)',
+      },
+      {
+        sourceKind: 'addon',
+        sourceName: 'Lossless NAS',
+        videoId: 'src:nas::bl-flac',
+        title: 'Blinding Lights',
+        artists: [{ name: 'The Weeknd' }],
+        album: { name: 'After Hours' },
+        durationSec: 201,
+        format: 'FLAC',
+        audioQuality: 'Lossless 16-bit/44.1kHz',
+      },
+      {
+        sourceKind: 'jiosaavn',
+        sourceName: 'JioSaavn',
+        videoId: 'saavn:bl-aac',
+        title: 'Blinding Lights',
+        artists: [{ name: 'The Weeknd' }],
+        album: { name: 'After Hours' },
+        durationSec: 200,
+        format: 'AAC / MP4',
+        audioQuality: 'High Quality (320kbps AAC)',
+      },
+    ];
+
+    const lossless = selectBestSourceCandidate(rows, target, { losslessOnly: true });
+    expect(lossless?.videoId).toBe('src:nas::bl-flac');
+    expect(lossless?.lossless).toBe(true);
+
+    const nonLosslessFallback = selectBestSourceCandidate(
+      rows.filter((r) => r.sourceKind !== 'addon'),
+      target,
+      { losslessOnly: false },
+    );
+    expect(nonLosslessFallback?.videoId).toBe('saavn:bl-aac');
+    expect(nonLosslessFallback?.lossless).toBe(false);
   });
 });
