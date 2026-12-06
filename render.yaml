@@ -1,0 +1,33 @@
+services:
+  - type: web
+    name: basa-backend
+    runtime: node
+    plan: starter
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /healthz
+    disk:
+      name: basa-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: BASA_DATA_DIR
+        value: /data
+      - key: BASA_DB_PATH
+        value: /data/basa.db
+      - key: JAM_TRUST_PROXY
+        value: "true"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: TOKEN_ENCRYPTION_SECRET
+        generateValue: true
+      - key: FRONTEND_URL
+        sync: false
+      - key: CORS_ALLOWED_ORIGINS
+        sync: false
+      - key: JAM_ALLOWED_ORIGINS
+        sync: false
+      - key: DISCORD_CLIENT_ID
+        value: "1543679166967193620"

@@ -23,7 +23,17 @@ function resolveFromRoot(p, fallback) {
 export const DATA_DIR = resolveFromRoot(process.env.BASA_DATA_DIR, './server/data');
 export const DB_PATH = resolveFromRoot(process.env.BASA_DB_PATH, './server/data/basa.db');
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
+const IS_EPHEMERAL_VERCEL = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+const ALLOW_EPHEMERAL_DB = boolEnv('BASA_ALLOW_EPHEMERAL_DB', false);
+const EPHEMERAL_SQLITE_BLOCKED = IS_EPHEMERAL_VERCEL && !ALLOW_EPHEMERAL_DB;
+
+if (!EPHEMERAL_SQLITE_BLOCKED) {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  } catch {
+    // Handled explicitly when opening the database
+  }
+}
 
 function loadOrCreateLocalSecret(filename, envValue, isProd) {
   if (envValue && envValue.trim().length >= 16) return envValue.trim();
@@ -61,23 +71,68 @@ function boolEnv(name, fallback) {
   return raw === '1' || raw.toLowerCase() === 'true';
 }
 
+const PORT = intEnv('PORT', 3000);
+const PLATFORM_PUBLIC_URL =
+  process.env.PUBLIC_BASE_URL ||
+  process.env.RENDER_EXTERNAL_URL ||
+  (process.env.RAILWAY_PUBLIC_DOMAIN ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN}` : '');
+const PUBLIC_BASE_URL = (PLATFORM_PUBLIC_URL || (IS_PROD ? '' : `http://localhost:${PORT}`)).replace(/\/+$/, '');
+const FRONTEND_URL = (process.env.FRONTEND_URL || PUBLIC_BASE_URL).trim().replace(/\/+$/, '');
+
+function splitOrigins(raw) {
+  return String(raw || '')
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+}
+
+const DEFAULT_DEV_ORIGINS = IS_PROD ? [] : [`http://localhost:${PORT}`, 'http://localhost:5173', `http://127.0.0.1:${PORT}`, 'http://127.0.0.1:5173'];
+const CONFIGURED_ORIGINS = [
+  ...new Set([
+    ...splitOrigins(process.env.JAM_ALLOWED_ORIGINS),
+    ...splitOrigins(process.env.CORS_ALLOWED_ORIGINS),
+    ...DEFAULT_DEV_ORIGINS,
+    ...(FRONTEND_URL ? [FRONTEND_URL] : []),
+    ...(PUBLIC_BASE_URL ? [PUBLIC_BASE_URL] : []),
+    ...(process.env.JAM_PUBLIC_ORIGIN ? [process.env.JAM_PUBLIC_ORIGIN.trim().replace(/\/+$/, '')] : []),
+  ]),
+];
+
+function matchesOriginRule(origin, rule) {
+  if (origin === rule) return true;
+  if (rule.includes('*')) {
+    const escaped = rule.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^./]+');
+    return new RegExp(`^${escaped}$`).test(origin);
+  }
+  return false;
+}
+
+export function isOriginAllowed(origin) {
+  if (!origin) return true;
+  if (!IS_PROD && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) return true;
+  return CONFIGURED_ORIGINS.some((rule) => matchesOriginRule(origin, rule));
+}
+
 export const config = {
   nodeEnv: NODE_ENV,
   isProd: IS_PROD,
-  port: intEnv('PORT', 3000),
-  publicBaseUrl: (process.env.PUBLIC_BASE_URL || `http://localhost:${intEnv('PORT', 3000)}`).replace(/\/+$/, ''),
+  port: PORT,
+  publicBaseUrl: PUBLIC_BASE_URL,
+  frontendUrl: FRONTEND_URL,
+  corsOrigins: CONFIGURED_ORIGINS,
+  ephemeralSqliteBlocked: EPHEMERAL_SQLITE_BLOCKED,
   dbPath: DB_PATH,
   jwtSecret: loadOrCreateLocalSecret('.jwt_secret', process.env.JWT_SECRET, IS_PROD),
   tokenEncryptionSecret: loadOrCreateLocalSecret('.token_secret', process.env.TOKEN_ENCRYPTION_SECRET, IS_PROD),
   google: {
     clientId: (process.env.GOOGLE_CLIENT_ID || '').trim(),
     clientSecret: (process.env.GOOGLE_CLIENT_SECRET || '').trim(),
-    redirectUri: (process.env.GOOGLE_REDIRECT_URI || `${(process.env.PUBLIC_BASE_URL || `http://localhost:${intEnv('PORT', 3000)}`).replace(/\/+$/, '')}/api/auth/google/callback`).trim(),
+    redirectUri: (process.env.GOOGLE_REDIRECT_URI || (PUBLIC_BASE_URL ? `${PUBLIC_BASE_URL}/api/auth/google/callback` : '')).trim(),
   },
   spotify: {
     clientId: (process.env.SPOTIFY_CLIENT_ID || '').trim(),
     clientSecret: (process.env.SPOTIFY_CLIENT_SECRET || '').trim(),
-    redirectUri: (process.env.SPOTIFY_REDIRECT_URI || `${(process.env.PUBLIC_BASE_URL || `http://localhost:${intEnv('PORT', 3000)}`).replace(/\/+$/, '')}/api/auth/spotify/callback`).trim(),
+    redirectUri: (process.env.SPOTIFY_REDIRECT_URI || (PUBLIC_BASE_URL ? `${PUBLIC_BASE_URL}/api/auth/spotify/callback` : '')).trim(),
   },
   lastfm: {
     apiKey: (process.env.LASTFM_API_KEY || '').trim(),
@@ -104,11 +159,8 @@ export const config = {
     requestMaxBytes: intEnv('JAM_REQUEST_MAX_BYTES', 16384),
     websocketMaxBytes: intEnv('JAM_WEBSOCKET_MAX_BYTES', 16384),
     connectionIdleMs: intEnv('JAM_CONNECTION_IDLE_MS', 900000),
-    allowedOrigins: (process.env.JAM_ALLOWED_ORIGINS || 'http://localhost:3000,http://localhost:5173')
-      .split(',')
-      .map((s) => s.trim().replace(/\/+$/, ''))
-      .filter(Boolean),
-    trustProxy: boolEnv('JAM_TRUST_PROXY', false),
+    allowedOrigins: CONFIGURED_ORIGINS,
+    trustProxy: boolEnv('JAM_TRUST_PROXY', IS_PROD),
     publicOrigin: (process.env.JAM_PUBLIC_ORIGIN || '').trim().replace(/\/+$/, ''),
     presenceIntervalSec: intEnv('JAM_PRESENCE_INTERVAL_SEC', 300),
     presenceGraceSec: intEnv('JAM_PRESENCE_GRACE_SEC', 90),

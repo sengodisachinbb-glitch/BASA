@@ -207,4 +207,27 @@ describe('BASA 2.0 Unified Backend Integration Suite', () => {
       setTimeout(() => reject(new Error('WS sync timeout')), 4000);
     });
   });
+
+  it('validates Vercel Services deployment config and refuses ephemeral Vercel SQLite silently', async () => {
+    const projectRoot = path.resolve(import.meta.dirname, '../..');
+    const vercelCfg = JSON.parse(fs.readFileSync(path.join(projectRoot, 'vercel.json'), 'utf8'));
+    assert.ok(vercelCfg.services && vercelCfg.services.web, 'vercel.json must declare at least one service');
+    assert.equal(vercelCfg.services.web.framework, 'vite');
+    assert.equal(vercelCfg.services.web.root, 'web/app');
+    assert.equal(vercelCfg.framework, undefined, 'top-level framework is forbidden when services is used');
+    assert.equal(vercelCfg.buildCommand, undefined, 'top-level buildCommand is forbidden when services is used');
+    assert.ok(Array.isArray(vercelCfg.rewrites) && vercelCfg.rewrites.some((r) => r.destination?.service === 'web'));
+
+    const { spawnSync } = await import('node:child_process');
+    const check = spawnSync(
+      process.execPath,
+      ['-e', "import('./db/database.js').then(m => m.getDb()).then(() => process.exit(1), err => { if (err.message.includes('ERR_VERCEL_EPHEMERAL_SQLITE')) process.exit(0); console.error(err); process.exit(2); })"],
+      {
+        cwd: path.resolve(import.meta.dirname, '..'),
+        env: { ...process.env, VERCEL: '1', VERCEL_ENV: 'production', NODE_ENV: 'production' },
+        encoding: 'utf8',
+      },
+    );
+    assert.equal(check.status, 0, `Expected ERR_VERCEL_EPHEMERAL_SQLITE guard, got status=${check.status}: ${check.stderr}`);
+  });
 });

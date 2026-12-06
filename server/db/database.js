@@ -37,6 +37,11 @@ export function saveDatabaseSync(db) {
 }
 
 export async function getDb() {
+  if (config.ephemeralSqliteBlocked) {
+    throw new Error(
+      '[db] ERR_VERCEL_EPHEMERAL_SQLITE: SQLite persistence (basa.db) cannot run safely on Vercel ephemeral serverless storage without losing user data. Deploy @basa/server on a persistent Node.js host (Railway, Render, or VPS with a mounted /data disk) and connect Vercel via VITE_API_BASE_URL.',
+    );
+  }
   if (dbPromise) return dbPromise;
   dbPromise = (async () => {
     const SQL = await initSqlJs();

@@ -1,5 +1,6 @@
 import { BridgeCallError } from '@basa/shared/bridge';
 import { getBridge } from '@/extension/bridge';
+import { apiUrl } from '@/lib/runtimeUrls';
 
 export const LYRIC_EXTENSION_ORIGINS = [
   'https://mobileservice.kugou.com',
@@ -53,8 +54,9 @@ export interface GetOptions {
 
 async function viaBackend(url: string, headers: Record<string, string> | undefined): Promise<string | null> {
   try {
-    const resp = await fetch('/api/lyrics/fetch', {
+    const resp = await fetch(apiUrl('/api/lyrics/fetch'), {
       method: 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url, ...(headers && { headers }) }),
       signal: AbortSignal.timeout(EXTENSION_TIMEOUT_MS),

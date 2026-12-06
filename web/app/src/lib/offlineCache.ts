@@ -1,6 +1,7 @@
 import { openDB, type IDBPDatabase } from 'idb';
 import type { Track } from '@/data/music/types';
 import { useAppSettings, type AudioQualityTier } from '@/state/appSettings';
+import { apiUrl } from './runtimeUrls';
 
 export interface OfflineTrackEntry {
   videoId: string;
@@ -41,12 +42,12 @@ export function resolveStreamPathForTrack(track: Pick<Track, 'videoId'> & { stre
   if (track.videoId.startsWith('src:')) {
     const [srcPart, trackId] = track.videoId.slice(4).split('::');
     if (srcPart && trackId) {
-      return `/api/sources/${encodeURIComponent(srcPart)}/stream/${encodeURIComponent(trackId)}?quality=${encodeURIComponent(q)}`;
+      return apiUrl(`/api/sources/${encodeURIComponent(srcPart)}/stream/${encodeURIComponent(trackId)}?quality=${encodeURIComponent(q)}`);
     }
   }
   if (track.videoId.startsWith('saavn:')) {
     const hq = q === 'LOW' ? '0' : '1';
-    return `/api/sources/jiosaavn/stream/${encodeURIComponent(track.videoId.slice(6))}?hq=${hq}`;
+    return apiUrl(`/api/sources/jiosaavn/stream/${encodeURIComponent(track.videoId.slice(6))}?hq=${hq}`);
   }
   if (track.videoId.startsWith('webdav:')) {
     const rest = track.videoId.slice(7);
@@ -56,13 +57,13 @@ export function resolveStreamPathForTrack(track: Pick<Track, 'videoId'> & { stre
       const b64 = rest.slice(sep + 1).replace(/-/g, '+').replace(/_/g, '/');
       try {
         const href = atob(b64);
-        return `/api/sources/webdav/${encodeURIComponent(sourceId)}/stream?href=${encodeURIComponent(href)}`;
+        return apiUrl(`/api/sources/webdav/${encodeURIComponent(sourceId)}/stream?href=${encodeURIComponent(href)}`);
       } catch {
         // Fall through
       }
     }
   }
-  return `/api/ytmusic/stream/${encodeURIComponent(track.videoId)}?quality=${encodeURIComponent(q)}`;
+  return apiUrl(`/api/ytmusic/stream/${encodeURIComponent(track.videoId)}?quality=${encodeURIComponent(q)}`);
 }
 
 export async function getCachedMediaUrl(videoId: string): Promise<{ url: string; entry: OfflineTrackEntry } | null> {
@@ -83,7 +84,8 @@ export async function getCachedMediaUrl(videoId: string): Promise<{ url: string;
 const OFFLINE_CHUNK_BYTES = 1024 * 1024; // Bounded Range chunks bypass YouTube single-GET speed throttling (ChunkedDataSource.kt)
 
 async function fetchChunkedOfflineAudio(streamPath: string): Promise<{ blob: Blob; mimeType: string }> {
-  const first = await fetch(streamPath, {
+  const url = apiUrl(streamPath);
+  const first = await fetch(url, {
     credentials: 'include',
     headers: { Range: `bytes=0-${OFFLINE_CHUNK_BYTES - 1}` },
   });
@@ -105,7 +107,7 @@ async function fetchChunkedOfflineAudio(streamPath: string): Promise<{ blob: Blo
 
   while (offset < totalBytes) {
     const end = Math.min(totalBytes - 1, offset + OFFLINE_CHUNK_BYTES - 1);
-    const part = await fetch(streamPath, {
+    const part = await fetch(url, {
       credentials: 'include',
       headers: { Range: `bytes=${offset}-${end}` },
     });

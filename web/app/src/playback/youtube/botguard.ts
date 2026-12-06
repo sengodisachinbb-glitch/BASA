@@ -2,6 +2,7 @@ import type { BotGuardClient } from 'bgutils-js/botguard';
 import type { IBotguardClientSideBgChallenge, WebPoSignalOutput } from 'bgutils-js/shared-types';
 import type { WebPoMinter } from 'bgutils-js/webpo';
 import { getBridge } from '@/extension/bridge';
+import { apiUrl } from '@/lib/runtimeUrls';
 import { timed, trackLog } from '../trackLog';
 
 const REQUEST_KEY = 'O43z0dpjhgX20SCx4KAo';
@@ -78,8 +79,9 @@ class BotguardService {
       status = integrityResponse.status;
       responseBody = integrityResponse.body;
     } else {
-      const proxyResp = await fetch('/api/ytmusic/bridge', {
+      const proxyResp = await fetch(apiUrl('/api/ytmusic/bridge'), {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           url: buildURL('GenerateIT', true),

@@ -10,6 +10,7 @@ import {
 import { alignTempoOctave, analyzePcmSamples, evaluateTransitionCurve, planTransition } from './automix';
 import { isTrulyLossless, qualityTierLabel } from './nerdStats';
 import { DEFAULT_APP_SETTINGS } from '@/state/appSettings';
+import { apiUrl, partyServerOrigin } from '@/lib/runtimeUrls';
 
 const track = (id: string, title = id, albumId: string | null = null, index: number | null = null): Track => ({
   videoId: id,
@@ -140,5 +141,11 @@ describe('NerdStats & Source Defaults Parity', () => {
 
   it('keeps JioSaavn opt-in disabled by default matching SourceRegistry.kt', () => {
     expect(DEFAULT_APP_SETTINGS.jiosaavnOptIn).toBe(false);
+  });
+
+  it('resolves API and party origins without hardcoded localhost in production client utilities', () => {
+    expect(apiUrl('/api/health')).toBe('/api/health');
+    expect(apiUrl('https://cdn.example.com/audio.flac')).toBe('https://cdn.example.com/audio.flac');
+    expect(partyServerOrigin()).not.toContain('localhost:3000');
   });
 });

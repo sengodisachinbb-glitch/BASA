@@ -4,6 +4,7 @@ import { getBridge } from '@/extension/bridge';
 import { extensionQueryKey } from '@/extension/useExtension';
 import { ensureYtAuth, identityOf, noteMusicIdentity } from '@/extension/useYtAuth';
 import { queryClient } from '@/lib/queryClient';
+import { apiUrl } from '@/lib/runtimeUrls';
 import { trackLog } from '../trackLog';
 
 let instance: Promise<Innertube> | null = null;
@@ -53,8 +54,9 @@ async function backendYouTubeFetch(url: URL, init?: RequestInit, request?: Reque
   if (body === undefined && request && method === 'POST') body = await request.text();
   if (body != null && typeof body !== 'string') body = await new Response(body).text();
 
-  const res = await fetch('/api/ytmusic/bridge', {
+  const res = await fetch(apiUrl('/api/ytmusic/bridge'), {
     method: 'POST',
+    credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ url: url.toString(), method, headers, ...(typeof body === 'string' && { body }) }),
     signal: init?.signal ?? request?.signal ?? null,

@@ -74,7 +74,7 @@ self.addEventListener('fetch', (event) => {
         })
         .catch(async () => {
           const cache = await caches.open(SHELL_CACHE);
-          return (await cache.match('/')) || (await cache.match('/home')) || Response.error();
+          return (await cache.match('/')) || (await cache.match('/index.html')) || (await cache.match('/home')) || Response.error();
         }),
     );
     return;

@@ -2,7 +2,7 @@
  * Party invites: `https://<host>/invite/<CODE>`, `basa://party/<CODE>`, or `bitchord://party/<CODE>`.
  */
 
-export const INVITE_ORIGIN = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
+export const INVITE_ORIGIN = typeof window !== 'undefined' ? window.location.origin : '';
 export const CODE_LENGTH = 6;
 
 export function cleanCode(raw: string): string | null {

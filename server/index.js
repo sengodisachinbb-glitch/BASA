@@ -3,7 +3,7 @@ import http from 'node:http';
 import path from 'node:path';
 import cors from 'cors';
 import express from 'express';
-import { config, WEB_APP_ROOT, WEB_DIST_DIR } from './config.js';
+import { config, isOriginAllowed, WEB_APP_ROOT, WEB_DIST_DIR } from './config.js';
 import { getDb, saveDatabaseSync } from './db/database.js';
 import { attachListenTogether } from './listenTogether/routes.js';
 import { resolveUser } from './middleware/auth.js';
@@ -26,6 +26,9 @@ export async function createBasaServer({ dev = IS_DEV, attachHmr = dev } = {}) {
   const httpServer = http.createServer(app);
 
   app.disable('x-powered-by');
+  if (config.isProd || config.jam.trustProxy) {
+    app.set('trust proxy', 1);
+  }
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -35,11 +38,7 @@ export async function createBasaServer({ dev = IS_DEV, attachHmr = dev } = {}) {
   app.use(
     cors({
       origin(origin, cb) {
-        if (!origin) return cb(null, true);
-        if (config.jam.allowedOrigins.includes(origin) || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
-          return cb(null, true);
-        }
-        return cb(null, false);
+        return cb(null, isOriginAllowed(origin));
       },
       credentials: true,
       exposedHeaders: ['X-Basa-Client', 'X-Basa-Itag', 'X-Basa-Bitrate', 'X-Basa-Sample-Rate', 'X-Basa-Bit-Depth', 'X-Basa-Codec', 'X-Basa-Loudness-Db'],
@@ -111,13 +110,25 @@ export async function createBasaServer({ dev = IS_DEV, attachHmr = dev } = {}) {
         },
       }),
     );
-    app.get('*', (_req, res) => {
+    app.get('*', (req, res) => {
       const indexHtml = path.join(WEB_DIST_DIR, 'index.html');
       if (fs.existsSync(indexHtml)) {
         res.setHeader('Cache-Control', 'no-cache');
         return res.sendFile(indexHtml);
       }
-      res.status(503).send('BASA frontend bundle not built yet. Run `npm run build` first.');
+      if (req.path === '/') {
+        return res.json({
+          ok: true,
+          service: 'basa-api',
+          version: '2.0.0',
+          mode: 'backend-only',
+          frontendUrl: config.frontendUrl || null,
+        });
+      }
+      if (config.frontendUrl && config.frontendUrl !== config.publicBaseUrl) {
+        return res.redirect(`${config.frontendUrl}${req.originalUrl}`);
+      }
+      res.status(503).send('BASA frontend bundle not built on this server. Set FRONTEND_URL or run `npm run build`.');
     });
   }
 
@@ -130,7 +141,7 @@ if (isEntrypoint) {
     .then(({ httpServer, db }) => {
       httpServer.listen(config.port, '0.0.0.0', () => {
         console.log(`\n  BASA 2.0 Web Application (${IS_DEV ? 'development' : 'production'})`);
-        console.log(`  Local:   http://localhost:${config.port}`);
+        console.log(`  Origin:  ${config.publicBaseUrl || `http://localhost:${config.port}`}`);
         console.log(`  DB:      ${config.dbPath}`);
         console.log(`  Mode:    Unified Express + Listen Together WS + ${IS_DEV ? 'Vite HMR' : 'Static Dist'}\n`);
       });

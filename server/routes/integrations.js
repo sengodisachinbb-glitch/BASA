@@ -138,6 +138,13 @@ async function upsertAccount(userId, provider, { providerUserId, displayName, av
   return id;
 }
 
+function frontendUrlFor(routePath) {
+  if (config.frontendUrl && (!config.publicBaseUrl || config.frontendUrl !== config.publicBaseUrl)) {
+    return `${config.frontendUrl}${routePath}`;
+  }
+  return routePath;
+}
+
 export function createIntegrationsRouter() {
   const router = Router();
 
@@ -202,7 +209,7 @@ export function createIntegrationsRouter() {
     const entry = pendingStates.get(state);
     pendingStates.delete(state);
     if (!code || !entry || entry.provider !== 'google') {
-      return res.redirect('/settings?oauth=google_error');
+      return res.redirect(frontendUrlFor('/settings?oauth=google_error'));
     }
     try {
       const tokenResp = await fetch('https://oauth2.googleapis.com/token', {
@@ -217,7 +224,7 @@ export function createIntegrationsRouter() {
         }),
       });
       const tokens = await tokenResp.json();
-      if (!tokenResp.ok || !tokens.access_token) return res.redirect('/settings?oauth=google_token_error');
+      if (!tokenResp.ok || !tokens.access_token) return res.redirect(frontendUrlFor('/settings?oauth=google_token_error'));
 
       const profileResp = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
         headers: { Authorization: `Bearer ${tokens.access_token}` },
@@ -236,9 +243,9 @@ export function createIntegrationsRouter() {
         },
         metadata: { email: profile.email || null },
       });
-      res.redirect('/settings?oauth=google_connected');
+      res.redirect(frontendUrlFor('/settings?oauth=google_connected'));
     } catch {
-      res.redirect('/settings?oauth=google_error');
+      res.redirect(frontendUrlFor('/settings?oauth=google_error'));
     }
   });
 
@@ -364,7 +371,7 @@ export function createIntegrationsRouter() {
     const entry = pendingStates.get(state);
     pendingStates.delete(state);
     if (!code || !entry || entry.provider !== 'spotify') {
-      return res.redirect('/spotify?oauth=spotify_error');
+      return res.redirect(frontendUrlFor('/spotify?oauth=spotify_error'));
     }
     try {
       const tokenResp = await fetch('https://accounts.spotify.com/api/token', {
@@ -383,7 +390,7 @@ export function createIntegrationsRouter() {
         }),
       });
       const tokens = await tokenResp.json();
-      if (!tokenResp.ok || !tokens.access_token) return res.redirect('/spotify?oauth=spotify_token_error');
+      if (!tokenResp.ok || !tokens.access_token) return res.redirect(frontendUrlFor('/spotify?oauth=spotify_token_error'));
 
       const profileResp = await fetch('https://api.spotify.com/v1/me', {
         headers: { Authorization: `Bearer ${tokens.access_token}` },
@@ -401,9 +408,9 @@ export function createIntegrationsRouter() {
         },
         metadata: { product: profile.product || null },
       });
-      res.redirect('/spotify?oauth=spotify_connected');
+      res.redirect(frontendUrlFor('/spotify?oauth=spotify_connected'));
     } catch {
-      res.redirect('/spotify?oauth=spotify_error');
+      res.redirect(frontendUrlFor('/spotify?oauth=spotify_error'));
     }
   });
 

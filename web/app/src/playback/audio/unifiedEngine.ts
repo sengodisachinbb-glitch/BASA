@@ -4,6 +4,7 @@ import { extensionQueryKey } from '@/extension/useExtension';
 import { queryClient } from '@/lib/queryClient';
 import { getLocalTrackPlayback } from '@/lib/localLibrary';
 import { activeAudioQuality, getCachedMediaUrl, resolveStreamPathForTrack } from '@/lib/offlineCache';
+import { apiUrl, isCrossOriginApiUrl } from '@/lib/runtimeUrls';
 import { ANNA_NAGAR_FIGURES_VIDEO_ID } from '@/data/music/promoted';
 import { useAppSettings } from '@/state/appSettings';
 import type { LoadedTrack, VideoStream } from '@/playback/youtube/engine';
@@ -295,7 +296,7 @@ export class UnifiedAudioEngine {
 
     let info: StreamInfoJson | null = null;
     try {
-      const resp = await fetch(`/api/ytmusic/stream-info/${encodeURIComponent(videoId)}?quality=${encodeURIComponent(quality)}`, {
+      const resp = await fetch(apiUrl(`/api/ytmusic/stream-info/${encodeURIComponent(videoId)}?quality=${encodeURIComponent(quality)}`), {
         credentials: 'include',
       });
       if (resp.ok) info = (await resp.json()) as StreamInfoJson;
@@ -304,7 +305,7 @@ export class UnifiedAudioEngine {
     }
     if (seq !== this.loadSeq) throw new SupersededError();
 
-    const streamUrl = info?.streamPath || `/api/ytmusic/stream/${encodeURIComponent(videoId)}?quality=${encodeURIComponent(quality)}`;
+    const streamUrl = apiUrl(info?.streamPath || `/api/ytmusic/stream/${encodeURIComponent(videoId)}?quality=${encodeURIComponent(quality)}`);
     const loudness = typeof info?.loudnessDb === 'number' ? info.loudnessDb : null;
     dspEngine.setTrackLoudnessDb(loudness);
 
@@ -355,6 +356,7 @@ export class UnifiedAudioEngine {
     const targetSpeed = Math.max(0.5, Math.min(2.0, useAppSettings.getState().playbackSpeed || 1));
     audio.defaultPlaybackRate = targetSpeed;
     audio.playbackRate = targetSpeed;
+    audio.crossOrigin = url.startsWith('blob:') || url.startsWith('data:') ? null : isCrossOriginApiUrl(url) ? 'use-credentials' : null;
     audio.src = url;
     audio.load();
 

@@ -1,5 +1,7 @@
+import { apiUrl } from './runtimeUrls';
+
 export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(path, {
+  const resp = await fetch(apiUrl(path), {
     credentials: 'include',
     ...init,
     headers: {

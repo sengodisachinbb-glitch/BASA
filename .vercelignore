@@ -1,0 +1,8 @@
+.env
+.env.*
+!.env.example
+node_modules
+server/data
+server/tests/*.sqlite
+web/app/dist
+.git

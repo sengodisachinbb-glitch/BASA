@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { ytAuthSnapshot } from '@/extension/useYtAuth';
+import { apiUrl, partyServerOrigin } from '@/lib/runtimeUrls';
 import { ServerClock } from './clock';
 import { cleanCode, CODE_LENGTH, sanitizeServerUrl } from './invite';
 import {
@@ -35,7 +36,7 @@ import {
  * the server's 45 s grace, so a refresh is invisible to everyone else.
  */
 
-export const DEFAULT_SERVER = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
+export const DEFAULT_SERVER = partyServerOrigin();
 export const MAX_UPCOMING = 25;
 const PING_INTERVAL_MS = 15_000;
 const REPORT_INTERVAL_MS = 10_000;
@@ -161,7 +162,7 @@ async function identity(): Promise<Omit<JoinRequest, 'maxMembers' | 'autoplayEna
   let fallbackName = savedName || 'BASA Listener';
   let avatarUrl: string | null = null;
   try {
-    const me = await fetch('/api/auth/me').then((r) => (r.ok ? r.json() : null)) as {
+    const me = await fetch(apiUrl('/api/auth/me'), { credentials: 'include' }).then((r) => (r.ok ? r.json() : null)) as {
       user?: { id?: string; displayName?: string; avatarUrl?: string | null };
     } | null;
     if (!savedName && me?.user?.displayName) fallbackName = me.user.displayName;
