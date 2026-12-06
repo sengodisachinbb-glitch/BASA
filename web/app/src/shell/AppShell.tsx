@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect } from 'react';
 import { Outlet } from 'react-router';
+import { exchangeOAuthCode, invalidateIntegrationQueries } from '@/data/integrations';
 import { usePwa } from '@/lib/pwa';
 import { resumeSession } from '@/party/listenTogether';
 import { startPartySync } from '@/party/partySync';
@@ -28,6 +29,22 @@ export function AppShell() {
     return startPartySync();
   }, []);
   useEffect(() => startHistoryReporting(), []);
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const exchange = params.get('exchange');
+    const oauth = params.get('oauth');
+    if (!exchange && !oauth) return;
+
+    if (exchange) {
+      params.delete('exchange');
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+      window.history.replaceState(null, '', nextUrl);
+      void exchangeOAuthCode(exchange).catch(() => {});
+    } else {
+      void invalidateIntegrationQueries();
+    }
+  }, []);
 
   const bannerDismissed = useUi((s) => s.installBannerDismissed);
   const dismissBanner = useUi((s) => s.dismissInstallBanner);

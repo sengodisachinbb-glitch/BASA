@@ -4,6 +4,7 @@ import { useAppleSettings } from '@/data/apple/motionArt';
 import { useHostAccess } from '@/extension/useHostAccess';
 import { LYRIC_EXTENSION_ORIGINS } from '@/lyrics/http';
 import { useSpotifySettings } from '@/data/spotify/canvas';
+import { useExtension } from '@/extension/useExtension';
 import {
   useDiscord,
   useDiscordConnect,
@@ -139,24 +140,45 @@ function discordText(status: DiscordStatus): string {
   return `${user.name} · on`;
 }
 
-export function Toggle({ label, detail, checked, onChange }: { label: string; detail?: string; checked: boolean; onChange: (on: boolean) => void }) {
+export function Toggle({
+  label,
+  detail,
+  checked,
+  disabled,
+  onChange,
+}: {
+  label: string;
+  detail?: string;
+  checked: boolean;
+  disabled?: boolean;
+  onChange: (on: boolean) => void;
+}) {
   return (
-    <label className={settingsUi.controlRow}>
+    <label className={`${settingsUi.controlRow} ${disabled ? 'cursor-not-allowed opacity-60' : ''}`}>
       <span className={settingsUi.rowText}>
         <span>{label}</span>
         {detail && <span className={settingsUi.rowDetail}>{detail}</span>}
       </span>
-      <input type="checkbox" className={settingsUi.switch} checked={checked} onChange={(e) => onChange(e.currentTarget.checked)} />
+      <input
+        type="checkbox"
+        className={settingsUi.switch}
+        checked={checked}
+        disabled={disabled}
+        onChange={(e) => onChange(e.currentTarget.checked)}
+      />
     </label>
   );
 }
 
-/** Spotify Canvas behind the lyrics; only offered once signed in to Spotify. */
+/** Spotify Canvas behind the lyrics; only offered when the companion extension provides Canvas playback. */
 export function CanvasToggle() {
+  const extension = useExtension();
   const auth = useSpotifyAuth();
   const canvas = useSpotifySettings((s) => s.canvas);
   const setCanvas = useSpotifySettings((s) => s.setCanvas);
-  if (auth.state !== 'ready' || !auth.auth.signedIn) return null;
+  const canFetchCanvas =
+    extension.state === 'present' && extension.extension.info.capabilities.includes('spotify');
+  if (!canFetchCanvas || auth.state !== 'ready' || !auth.auth.signedIn) return null;
   return (
     <Toggle
       label="Spotify Canvas"

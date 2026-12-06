@@ -2,6 +2,7 @@ import { ArrowUpRight, ChevronsUpDown, User } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { Menu, MenuHeader, MenuItem, MenuSeparator } from '@/components/Menu';
+import { useIntegrationsStatus } from '@/data/integrations';
 import { useRefreshYtAuth, useSelectChannel, useSetConnected, useYtAuth } from '@/extension/useYtAuth';
 import { apiFetch } from '@/lib/apiClient';
 
@@ -21,27 +22,18 @@ function Avatar({ src, name, size }: { src: string | null; name: string; size: n
   );
 }
 
-interface IntegrationSummary {
-  accounts?: {
-    google?: { displayName: string; avatarUrl: string | null };
-  };
-}
-
 export function AccountButton() {
   const status = useYtAuth();
+  const integrations = useIntegrationsStatus();
   const select = useSelectChannel();
   const connect = useSetConnected();
   const refresh = useRefreshYtAuth();
   const navigate = useNavigate();
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
-  const [googleAccount, setGoogleAccount] = useState<{ displayName: string; avatarUrl: string | null } | null>(null);
   const [profileName, setProfileName] = useState('BASA Listener');
   const close = useCallback(() => setAnchor(null), []);
 
   useEffect(() => {
-    void apiFetch<IntegrationSummary>('/api/integrations/status')
-      .then((d) => setGoogleAccount(d.accounts?.google ?? null))
-      .catch(() => {});
     void apiFetch<{ user: { displayName: string } }>('/api/auth/me')
       .then((d) => {
         if (d.user?.displayName) setProfileName(d.user.displayName);
@@ -127,15 +119,34 @@ export function AccountButton() {
     );
   }
 
-  if (googleAccount) {
+  const googleAccount = integrations.data?.accounts?.google;
+  if (googleAccount?.connected) {
     return (
       <button
         type="button"
-        onClick={() => void navigate('/settings')}
+        onClick={() => void navigate('/settings/youtube')}
         className="flex w-full min-w-0 items-center gap-2 rounded-nav px-1 py-1.5 text-start type-body-reduced text-primary hover:bg-quinary"
       >
-        <Avatar src={googleAccount.avatarUrl} name={googleAccount.displayName} size={24} />
-        <span className="min-w-0 flex-1 truncate">{googleAccount.displayName}</span>
+        <Avatar src={googleAccount.avatarUrl ?? null} name={googleAccount.displayName || 'Google'} size={24} />
+        <span className="min-w-0 flex-1 truncate">
+          {googleAccount.needsReconnect ? 'Reconnect Google' : googleAccount.displayName || 'YouTube Music'}
+        </span>
+      </button>
+    );
+  }
+
+  const spotifyAccount = integrations.data?.accounts?.spotify;
+  if (spotifyAccount?.connected) {
+    return (
+      <button
+        type="button"
+        onClick={() => void navigate('/spotify')}
+        className="flex w-full min-w-0 items-center gap-2 rounded-nav px-1 py-1.5 text-start type-body-reduced text-primary hover:bg-quinary"
+      >
+        <Avatar src={spotifyAccount.avatarUrl ?? null} name={spotifyAccount.displayName || 'Spotify'} size={24} />
+        <span className="min-w-0 flex-1 truncate">
+          {spotifyAccount.needsReconnect ? 'Reconnect Spotify' : spotifyAccount.displayName || 'Spotify'}
+        </span>
       </button>
     );
   }

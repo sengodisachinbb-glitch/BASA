@@ -1,13 +1,18 @@
-import { apiUrl } from './runtimeUrls';
+import { apiUrl, getSessionToken } from './runtimeUrls';
 
 export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = getSessionToken();
+  const headers = new Headers(init?.headers);
+  if (init?.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
   const resp = await fetch(apiUrl(path), {
     credentials: 'include',
     ...init,
-    headers: {
-      ...(init?.body && !(init.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
-      ...init?.headers,
-    },
+    headers,
   });
   if (!resp.ok) {
     let msg = `HTTP ${resp.status}`;

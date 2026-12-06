@@ -1,26 +1,16 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import { BarChart3, ChevronRight, Globe, HardDrive, Link2, Music, Radio, SlidersHorizontal, Speaker, Upload } from 'lucide-react';
 import { PrefetchLink } from '@/components/PrefetchLink';
+import { invalidateIntegrationQueries, useIntegrationsStatus } from '@/data/integrations';
 import { apiFetch } from '@/lib/apiClient';
 import { dspEngine } from '@/playback/audio/dspChain';
 import { useAppSettings, type AudioQualityTier, type DownloadQualityTier, type ThemeMode } from '@/state/appSettings';
 import { settingsUi } from './settingsStyles';
 
-interface IntegrationsStatus {
-  configured: {
-    google: boolean;
-    spotify: boolean;
-    lastfm: boolean;
-    listenbrainz: boolean;
-    discordIpc: boolean;
-  };
-  accounts: Record<string, { connected: boolean; displayName: string; providerUserId: string } | undefined>;
-  discordIpc: { connected: boolean; user?: { username?: string } | null; error?: string | null };
-}
-
 export function BasaExtraSettingsSections() {
   const s = useAppSettings();
-  const [status, setStatus] = useState<IntegrationsStatus | null>(null);
+  const integrations = useIntegrationsStatus();
+  const status = integrations.data ?? null;
   const [outputDevices, setOutputDevices] = useState<{ deviceId: string; label: string }[]>([]);
   const [msg, setMsg] = useState<string | null>(null);
   const [lbToken, setLbToken] = useState('');
@@ -32,29 +22,19 @@ export function BasaExtraSettingsSections() {
   const [showLbForm, setShowLbForm] = useState(false);
   const takeoutRef = useRef<HTMLInputElement>(null);
 
-  const loadStatus = useCallback(async () => {
-    try {
-      const res = await apiFetch<IntegrationsStatus>('/api/integrations/status');
-      setStatus(res);
-    } catch {
-      // Ignore offline
-    }
-  }, []);
+  const loadStatus = invalidateIntegrationQueries;
 
-  useEffect(() => {
-    void loadStatus();
-    if (navigator.mediaDevices?.enumerateDevices) {
-      void navigator.mediaDevices
-        .enumerateDevices()
-        .then((devs) => {
-          const outs = devs
-            .filter((d) => d.kind === 'audiooutput' && d.deviceId)
-            .map((d, i) => ({ deviceId: d.deviceId, label: d.label || `Audio Output ${i + 1}` }));
-          setOutputDevices(outs);
-        })
-        .catch(() => {});
-    }
-  }, [loadStatus]);
+  if (outputDevices.length === 0 && typeof navigator !== 'undefined' && navigator.mediaDevices?.enumerateDevices) {
+    void navigator.mediaDevices
+      .enumerateDevices()
+      .then((devs) => {
+        const outs = devs
+          .filter((d) => d.kind === 'audiooutput' && d.deviceId)
+          .map((d, i) => ({ deviceId: d.deviceId, label: d.label || `Audio Output ${i + 1}` }));
+        if (outs.length > 0) setOutputDevices(outs);
+      })
+      .catch(() => {});
+  }
 
   async function pickAudioOutputBrowser() {
     const md = navigator.mediaDevices as MediaDevices & { selectAudioOutput?: () => Promise<MediaDeviceInfo> };
@@ -287,22 +267,22 @@ export function BasaExtraSettingsSections() {
         </PrefetchLink>
       </section>
 
-      <h2 className={settingsUi.sectionHeader}>Google OAuth, Takeout & Scrobbling</h2>
+      <h2 className={settingsUi.sectionHeader}>Takeout & Scrobbling</h2>
       <section className={settingsUi.group}>
-        <div className={settingsUi.integration}>
+        <PrefetchLink to="/settings/youtube" className={settingsUi.linkRow}>
           <Link2 size={17} className="text-key" />
           <div className="min-w-0 flex-1">
-            <div className="type-body text-primary">Google / YouTube Account</div>
+            <div className="type-body text-primary">Manage Google / YouTube Music Sync</div>
             <div className="type-callout text-secondary">
-              {googleAcc ? `Connected as ${googleAcc.displayName}` : 'Optional OAuth 2.0 library & playlist sync'}
+              {googleAcc
+                ? googleAcc.needsReconnect
+                  ? 'Reconnect required'
+                  : `Connected as ${googleAcc.displayName ?? 'Google Account'}`
+                : 'OAuth 2.0 library, liked songs & playlist import'}
             </div>
           </div>
-          {googleAcc ? (
-            <button onClick={() => void disconnectProvider('google')} className={settingsUi.inlineButton}>Disconnect</button>
-          ) : (
-            <button onClick={() => void connectGoogleOAuth()} className={settingsUi.inlineButton}>Connect</button>
-          )}
-        </div>
+          <ChevronRight size={16} className={settingsUi.chevron} />
+        </PrefetchLink>
 
         <div className={settingsUi.integrationPlain}>
           <Upload size={17} className="text-secondary" />

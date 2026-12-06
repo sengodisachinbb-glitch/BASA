@@ -240,4 +240,281 @@ describe('BASA 2.0 Unified Backend Integration Suite', () => {
     assert.match(railwayToml, /builder\s*=\s*"DOCKERFILE"/);
     assert.match(railwayToml, /healthcheckPath\s*=\s*"\/healthz"/);
   });
+
+  it('runs complete PKCE Google & Spotify OAuth flows, playlist/likes sync without duplicates, reconnect detection, and disconnect cleanup', async () => {
+    const { config } = await import('../config.js');
+    const prevGoogleId = config.google.clientId;
+    const prevGoogleSecret = config.google.clientSecret;
+    const prevSpotifyId = config.spotify.clientId;
+    const prevSpotifySecret = config.spotify.clientSecret;
+    const origFetch = globalThis.fetch;
+
+    config.google.clientId = 'test-google-client-id';
+    config.google.clientSecret = 'test-google-client-secret';
+    config.spotify.clientId = 'test-spotify-client-id';
+    config.spotify.clientSecret = 'test-spotify-client-secret';
+
+    const revokedTokens = [];
+    let googleApiShould401 = false;
+
+    globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith(baseUrl)) {
+        return origFetch(input, init);
+      }
+      if (url === 'https://oauth2.googleapis.com/token') {
+        return new Response(
+          JSON.stringify({ access_token: 'g_acc_123', refresh_token: 'g_ref_456', expires_in: 3600, scope: 'openid profile email https://www.googleapis.com/auth/youtube.readonly' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === 'https://www.googleapis.com/oauth2/v2/userinfo') {
+        return new Response(
+          JSON.stringify({ id: 'g-user-1', name: 'Test YouTube Listener', email: 'yt@example.com', picture: 'https://example.com/yt.png' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.startsWith('https://www.googleapis.com/youtube/v3/playlists')) {
+        if (googleApiShould401) return new Response(JSON.stringify({ error: { code: 401 } }), { status: 401 });
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                id: 'PL_PRIV_1',
+                snippet: { title: 'Private Synthwave', description: 'Private YT playlist', thumbnails: { high: { url: 'https://example.com/pl.jpg' } } },
+                status: { privacyStatus: 'private' },
+                contentDetails: { itemCount: 2 },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.startsWith('https://www.googleapis.com/youtube/v3/playlistItems')) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              { contentDetails: { videoId: 'vidAlpha0001' }, snippet: { title: 'First Track', videoOwnerChannelTitle: 'Artist One - Topic' } },
+              { contentDetails: { videoId: 'vidBeta00002' }, snippet: { title: 'Second Track', videoOwnerChannelTitle: 'Artist Two - Topic' } },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.startsWith('https://www.googleapis.com/youtube/v3/videos')) {
+        if (url.includes('myRating=like')) {
+          return new Response(
+            JSON.stringify({
+              items: [
+                { id: 'vidLike00001', snippet: { title: 'Liked Song One', channelTitle: 'Artist Like - Topic' }, contentDetails: { duration: 'PT3M45S' } },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            items: [
+              { id: 'vidAlpha0001', contentDetails: { duration: 'PT3M20S' } },
+              { id: 'vidBeta00002', contentDetails: { duration: 'PT4M05S' } },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.startsWith('https://oauth2.googleapis.com/revoke')) {
+        revokedTokens.push(new URL(url).searchParams.get('token'));
+        return new Response('', { status: 200 });
+      }
+      if (url === 'https://accounts.spotify.com/api/token') {
+        return new Response(
+          JSON.stringify({ access_token: 'sp_acc_123', refresh_token: 'sp_ref_456', expires_in: 3600, scope: 'user-read-private user-library-read playlist-read-private' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === 'https://api.spotify.com/v1/me') {
+        return new Response(
+          JSON.stringify({ id: 'sp-user-1', display_name: 'Test Spotify Listener', product: 'premium', images: [{ url: 'https://example.com/sp.png' }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.startsWith('https://api.spotify.com/v1/me/playlists')) {
+        return new Response(
+          JSON.stringify({
+            total: 1,
+            items: [
+              { id: 'sp_pl_1', name: 'Midnight Drive', description: 'Night mix', public: false, owner: { display_name: 'Test Spotify Listener' }, tracks: { total: 1 }, images: [{ url: 'https://example.com/sppl.jpg' }] },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.startsWith('https://api.spotify.com/v1/me/tracks')) {
+        return new Response(
+          JSON.stringify({
+            total: 1,
+            items: [
+              { track: { id: 'sp_lk_1', name: 'Saved Song', explicit: true, duration_ms: 210000, artists: [{ name: 'Saved Artist' }], album: { name: 'Saved Album', images: [] }, external_ids: { isrc: 'USRC17607839' } } },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.startsWith('https://api.spotify.com/v1/playlists/sp_pl_1/tracks')) {
+        return new Response(
+          JSON.stringify({
+            total: 1,
+            items: [
+              { track: { id: 'sp_trk_1', name: 'Midnight Song', explicit: false, duration_ms: 195000, artists: [{ name: 'Synth Artist' }], album: { name: 'Neon LP', images: [{ url: 'https://example.com/art.jpg' }] }, external_ids: { isrc: 'GBAYE0601498' } } },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.startsWith('https://api.spotify.com/v1/playlists/sp_pl_1')) {
+        return new Response(
+          JSON.stringify({ id: 'sp_pl_1', name: 'Midnight Drive', description: 'Night mix', public: false, owner: { display_name: 'Test Spotify Listener' }, tracks: { total: 1 }, images: [{ url: 'https://example.com/sppl.jpg' }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      throw new Error(`Unexpected external fetch in OAuth test: ${url}`);
+    };
+
+    try {
+      // 1. Google PKCE URL + invalid CSRF state check
+      const gAuthResp = await fetch(`${baseUrl}/api/integrations/google/auth-url?returnTo=${encodeURIComponent('/settings/youtube')}`).then((r) => r.json());
+      const gAuthUrl = new URL(gAuthResp.url);
+      assert.equal(gAuthUrl.searchParams.get('code_challenge_method'), 'S256');
+      assert.ok(gAuthUrl.searchParams.get('code_challenge'));
+      const gState = gAuthUrl.searchParams.get('state');
+
+      const badCb = await fetch(`${baseUrl}/api/auth/google/callback?code=abc&state=tampered-state`, { redirect: 'manual' });
+      assert.equal(badCb.status, 302);
+      assert.match(badCb.headers.get('location') || '', /oauth=google_error/);
+
+      // 2. Valid Google callback -> exchange single-use code for Bearer token
+      const gCb = await fetch(`${baseUrl}/api/auth/google/callback?code=valid_code&state=${encodeURIComponent(gState)}`, { redirect: 'manual' });
+      assert.equal(gCb.status, 302);
+      const loc = gCb.headers.get('location') || '';
+      assert.match(loc, /oauth=google_connected/);
+      const exchangeCode = new URL(loc, baseUrl).searchParams.get('exchange');
+      assert.ok(exchangeCode);
+
+      const exRes = await fetch(`${baseUrl}/api/integrations/oauth/exchange`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: exchangeCode }),
+      }).then((r) => r.json());
+      assert.equal(exRes.ok, true);
+      assert.ok(exRes.token);
+
+      // Reusing single-use exchange code must fail
+      const replayRes = await fetch(`${baseUrl}/api/integrations/oauth/exchange`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: exchangeCode }),
+      });
+      assert.equal(replayRes.status, 400);
+
+      const authHeaders = { Authorization: `Bearer ${exRes.token}`, 'Content-Type': 'application/json' };
+
+      // 3. Google library & private playlist tracks & deduplicated sync
+      const gStatus = await fetch(`${baseUrl}/api/integrations/status`, { headers: authHeaders }).then((r) => r.json());
+      assert.equal(gStatus.accounts.google.connected, true);
+      assert.equal(gStatus.accounts.google.needsReconnect, false);
+      assert.equal('encrypted_tokens' in gStatus.accounts.google, false);
+
+      const gLib = await fetch(`${baseUrl}/api/integrations/google/library`, { headers: authHeaders }).then((r) => r.json());
+      assert.equal(gLib.playlists[0].id, 'PL_PRIV_1');
+      assert.equal(gLib.playlists[0].privacyStatus, 'private');
+      assert.equal(gLib.likedVideos[0].durationSec, 225);
+
+      const gPlTracks = await fetch(`${baseUrl}/api/integrations/google/playlists/PL_PRIV_1/tracks`, { headers: authHeaders }).then((r) => r.json());
+      assert.equal(gPlTracks.tracks.length, 2);
+      assert.equal(gPlTracks.tracks[0].durationSec, 200);
+      assert.equal(gPlTracks.tracks[1].durationSec, 245);
+
+      // Sync same playlist twice -> no duplicate playlists, track order preserved
+      const sync1 = await fetch(`${baseUrl}/api/library/playlists/sync`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ title: 'Private Synthwave', sourceType: 'youtube', externalId: 'PL_PRIV_1', tracks: gPlTracks.tracks }),
+      }).then((r) => r.json());
+      assert.equal(sync1.updated, false);
+      const sync2 = await fetch(`${baseUrl}/api/library/playlists/sync`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ title: 'Private Synthwave (Refreshed)', sourceType: 'youtube', externalId: 'PL_PRIV_1', tracks: [gPlTracks.tracks[1], gPlTracks.tracks[0]] }),
+      }).then((r) => r.json());
+      assert.equal(sync2.updated, true);
+      assert.equal(sync2.playlist.id, sync1.playlist.id);
+
+      const loadedSynced = await fetch(`${baseUrl}/api/library/playlists/${sync1.playlist.id}`, { headers: authHeaders }).then((r) => r.json());
+      assert.equal(loadedSynced.playlist.tracks.length, 2);
+      assert.equal(loadedSynced.playlist.tracks[0].videoId, 'vidBeta00002');
+      assert.equal(loadedSynced.playlist.tracks[1].videoId, 'vidAlpha0001');
+
+      // Batch likes sync
+      const likesSync = await fetch(`${baseUrl}/api/library/likes/batch`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ tracks: gLib.likedVideos }),
+      }).then((r) => r.json());
+      assert.equal(likesSync.added, 1);
+
+      // 4. Expired/revoked Google token -> marks needsReconnect: true
+      googleApiShould401 = true;
+      const expiredRes = await fetch(`${baseUrl}/api/integrations/google/library`, { headers: authHeaders });
+      assert.equal(expiredRes.status, 401);
+      const statusAfter401 = await fetch(`${baseUrl}/api/integrations/status`, { headers: authHeaders }).then((r) => r.json());
+      assert.equal(statusAfter401.accounts.google.needsReconnect, true);
+
+      // 5. Disconnect revokes token and removes account
+      await fetch(`${baseUrl}/api/integrations/google/disconnect`, { method: 'POST', headers: authHeaders });
+      assert.ok(revokedTokens.includes('g_ref_456'));
+      const statusAfterDisconnect = await fetch(`${baseUrl}/api/integrations/status`, { headers: authHeaders }).then((r) => r.json());
+      assert.equal(statusAfterDisconnect.accounts.google, undefined);
+
+      // 6. Spotify PKCE + Playlists + Tracks (with ISRC + explicit)
+      const spAuthResp = await fetch(`${baseUrl}/api/integrations/spotify/auth-url?returnTo=${encodeURIComponent('/spotify')}`).then((r) => r.json());
+      const spAuthUrl = new URL(spAuthResp.url);
+      assert.equal(spAuthUrl.searchParams.get('code_challenge_method'), 'S256');
+      const spState = spAuthUrl.searchParams.get('state');
+
+      const spCb = await fetch(`${baseUrl}/api/auth/spotify/callback?code=sp_code&state=${encodeURIComponent(spState)}`, { redirect: 'manual' });
+      assert.equal(spCb.status, 302);
+      const spLoc = spCb.headers.get('location') || '';
+      assert.match(spLoc, /oauth=spotify_connected/);
+      const spExCode = new URL(spLoc, baseUrl).searchParams.get('exchange');
+      const spEx = await fetch(`${baseUrl}/api/integrations/oauth/exchange`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: spExCode }),
+      }).then((r) => r.json());
+      const spHeaders = { Authorization: `Bearer ${spEx.token}` };
+
+      const spPlaylists = await fetch(`${baseUrl}/api/integrations/spotify/playlists?offset=0`, { headers: spHeaders }).then((r) => r.json());
+      assert.equal(spPlaylists.items[0].id, 'liked');
+      assert.equal(spPlaylists.items[0].total, 1);
+      assert.equal(spPlaylists.items[1].id, 'sp_pl_1');
+      assert.equal(spPlaylists.items[1].isPublic, false);
+
+      const spInfo = await fetch(`${baseUrl}/api/integrations/spotify/playlists/sp_pl_1`, { headers: spHeaders }).then((r) => r.json());
+      assert.equal(spInfo.description, 'Night mix');
+
+      const spTracks = await fetch(`${baseUrl}/api/integrations/spotify/playlists/sp_pl_1/tracks?offset=0`, { headers: spHeaders }).then((r) => r.json());
+      assert.equal(spTracks.items[0].isrc, 'GBAYE0601498');
+      assert.equal(spTracks.items[0].explicit, false);
+
+      const spLikedTracks = await fetch(`${baseUrl}/api/integrations/spotify/playlists/liked/tracks?offset=0`, { headers: spHeaders }).then((r) => r.json());
+      assert.equal(spLikedTracks.items[0].isrc, 'USRC17607839');
+      assert.equal(spLikedTracks.items[0].explicit, true);
+    } finally {
+      globalThis.fetch = origFetch;
+      config.google.clientId = prevGoogleId;
+      config.google.clientSecret = prevGoogleSecret;
+      config.spotify.clientId = prevSpotifyId;
+      config.spotify.clientSecret = prevSpotifySecret;
+    }
+  });
 });

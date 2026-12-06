@@ -84,7 +84,58 @@ Deploy `@basa/server` using one of the included manifests:
 
 ---
 
-## 4. Third-Party Streaming Permissions & Hosting Notes
+## 4. Configuring YouTube Music (Google OAuth) & Spotify OAuth 2.0
+
+BASA executes Google and Spotify OAuth 2.0 Authorization Code + PKCE (`S256`) exchanges directly on `@basa/server` (no client secrets in Vite/Vercel and no browser extension required).
+
+### 4.1 Google Cloud Console Setup (YouTube Music Account & Playlist Sync)
+
+1. Open [Google Cloud Console → APIs & Services](https://console.cloud.google.com/apis/dashboard) and select or create a project.
+2. Enable **YouTube Data API v3**.
+3. Configure **OAuth consent screen**:
+   - Application type: **External** (or Internal for Google Workspace).
+   - Scopes (minimum required):
+     - `openid`
+     - `profile`
+     - `email`
+     - `https://www.googleapis.com/auth/youtube.readonly`
+   - While the consent screen is in **Testing** mode, add your Google test user email addresses under **Test users** (or publish for production verification).
+4. Create **Credentials → OAuth client ID → Web application**:
+   - **Authorized JavaScript origins**: Your Vercel frontend origin (e.g. `https://your-app.vercel.app`) and `http://localhost:3000` for local dev.
+   - **Authorized redirect URIs**:
+     - Production (Railway): `https://basa-backend-production-04beec12.up.railway.app/api/auth/google/callback`
+     - Local development: `http://localhost:3000/api/auth/google/callback`
+5. Set these variables on Railway (`basa-backend`):
+   - `GOOGLE_CLIENT_ID=<your-client-id>`
+   - `GOOGLE_CLIENT_SECRET=<your-client-secret>`
+   - `GOOGLE_REDIRECT_URI=https://basa-backend-production-04beec12.up.railway.app/api/auth/google/callback`
+   - `FRONTEND_URL=https://<your-vercel-domain>`
+
+**Capabilities & API Limits**:
+- Reads user profile (`displayName`, `email`, `avatar`), public/unlisted/private YouTube playlists (`playlists`, `playlistItems`), and liked music/videos (`videos?myRating=like`).
+- Google's public YouTube Data API v3 does **not** expose personal watch-history read or write endpoints; **Import Google Takeout Watch History** (`Settings → YouTube Music` or `/settings`) handles historical playback import cleanly, while live browser play-history reporting remains strictly gated on the optional BASA Companion Extension.
+
+### 4.2 Spotify Developer Dashboard Setup (OAuth + Library Sync)
+
+1. Open the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) and click **Create app**.
+2. Add **Redirect URIs**:
+   - Production (Railway): `https://basa-backend-production-04beec12.up.railway.app/api/auth/spotify/callback`
+   - Local development: `http://localhost:3000/api/auth/spotify/callback`
+3. Check **Web API** under APIs used.
+4. Copy **Client ID** and **Client Secret**, and set them on Railway (`basa-backend`):
+   - `SPOTIFY_CLIENT_ID=<your-spotify-client-id>`
+   - `SPOTIFY_CLIENT_SECRET=<your-spotify-client-secret>`
+   - `SPOTIFY_REDIRECT_URI=https://basa-backend-production-04beec12.up.railway.app/api/auth/spotify/callback`
+   - `FRONTEND_URL=https://<your-vercel-domain>`
+5. **Development Mode Note**: Spotify Development Mode apps restrict logins to emails explicitly added under **User Management** in the Spotify Developer Dashboard (and Spotify may require Extended Quota Mode for wide public distribution). Public Spotify playlist link import (`https://open.spotify.com/playlist/...`) continues working even without OAuth credentials.
+
+**Capabilities & API Limits**:
+- Scopes requested: `user-read-private`, `user-library-read`, `playlist-read-private`, `playlist-read-collaborative`.
+- BASA retrieves profile metadata, Liked Songs, and public/private/collaborative playlists, then matches tracks by title, artist, album, duration, and ISRC to playable BASA streams. Spotify does not allow third-party web applications to stream lossless DRM Spotify audio.
+
+---
+
+## 5. Third-Party Streaming Permissions & Hosting Notes
 
 - **YouTube / InnerTube & Datacenter IPs**: Cloud/VPS datacenter IPs (AWS, GCP, Render, Railway) are frequently challenged (`Sign in to confirm you're not a bot`) or rate-limited by YouTube compared to residential connections. If cloud audio streaming is throttled by YouTube, BASA users can still use the **BASA Companion Browser Extension** (runs requests in their own residential browser context) or configure their own residential VPS / external sources.
 - **CORS & Web Audio DSP (`Equalizer` / `Automix` / `Skip Silence`)**: Cross-origin audio tags set `crossOrigin="use-credentials"` strictly for `VITE_API_BASE_URL` streams while leaving `blob:` local IndexedDB files unaffected, matching `CORS_ALLOWED_ORIGINS` + `Access-Control-Expose-Headers` on `@basa/server`.

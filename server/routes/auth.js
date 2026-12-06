@@ -6,30 +6,30 @@ import { DEFAULT_USER_ID, one, run } from '../db/database.js';
 import { SESSION_COOKIE_NAME, signSessionToken } from '../middleware/auth.js';
 import { rateLimitMiddleware } from '../middleware/rateLimit.js';
 
+function isCrossOriginFrontend() {
+  if (!config.isProd || !config.frontendUrl || !config.publicBaseUrl) return false;
+  try {
+    return new URL(config.frontendUrl).origin !== new URL(config.publicBaseUrl).origin;
+  } catch {
+    return false;
+  }
+}
+
+export function setSessionCookie(res, token) {
+  const crossSite = isCrossOriginFrontend();
+  const isHttps = config.publicBaseUrl.startsWith('https://') || config.frontendUrl.startsWith('https://');
+  res.cookie(SESSION_COOKIE_NAME, token, {
+    httpOnly: true,
+    sameSite: crossSite ? 'none' : 'lax',
+    secure: (config.isProd && isHttps) || crossSite,
+    maxAge: 30 * 24 * 60 * 60 * 1000,
+    path: '/',
+  });
+}
+
 export function createAuthRouter() {
   const router = Router();
   const authLimit = rateLimitMiddleware({ windowMs: 60_000, limit: 30, message: 'Too many authentication attempts' });
-
-  function isCrossOriginFrontend() {
-    if (!config.isProd || !config.frontendUrl || !config.publicBaseUrl) return false;
-    try {
-      return new URL(config.frontendUrl).origin !== new URL(config.publicBaseUrl).origin;
-    } catch {
-      return false;
-    }
-  }
-
-  function setSessionCookie(res, token) {
-    const crossSite = isCrossOriginFrontend();
-    const isHttps = config.publicBaseUrl.startsWith('https://') || config.frontendUrl.startsWith('https://');
-    res.cookie(SESSION_COOKIE_NAME, token, {
-      httpOnly: true,
-      sameSite: crossSite ? 'none' : 'lax',
-      secure: (config.isProd && isHttps) || crossSite,
-      maxAge: 30 * 24 * 60 * 60 * 1000,
-      path: '/',
-    });
-  }
 
   router.get('/me', (req, res) => {
     res.json({

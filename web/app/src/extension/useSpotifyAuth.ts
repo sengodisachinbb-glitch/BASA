@@ -1,13 +1,14 @@
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { useEffect } from 'react';
 import type { DetectedExtension, SpotifyAuthState } from '@basa/shared/bridge';
+import { useIntegrationsStatus } from '@/data/integrations';
 import { queryClient } from '@/lib/queryClient';
 import { extensionQueryKey, useExtension } from './useExtension';
 
 /**
- * The browser's Spotify session as the extension reports it (prompt §7.1):
- * a name and a picture, never the cookie or a token. Kept current like the
- * YouTube one: a read on start, the extension's pushes, a re-read on focus.
+ * Spotify authentication resolved across:
+ * 1. BASA Companion Extension (optional, live browser Spotify session + Canvas)
+ * 2. Direct Spotify OAuth 2.0 session stored in BASA backend (/api/integrations/status)
  */
 
 export const spotifyAuthQueryKey = ['spotify', 'auth'] as const;
@@ -23,7 +24,6 @@ const supported = (extension: DetectedExtension | null) => !!extension?.info.cap
 function adopt(state: SpotifyAuthState): void {
   const before = queryClient.getQueryData<SpotifyAuthState>(spotifyAuthQueryKey);
   queryClient.setQueryData(spotifyAuthQueryKey, state);
-  // Another account, or none: every list read as the old one goes.
   if (before && (before.signedIn !== state.signedIn || before.user?.name !== state.user?.name)) {
     void queryClient.resetQueries({ queryKey: ['spotify', 'data'] });
   }
@@ -41,6 +41,7 @@ export type SpotifyAuthStatus = { state: 'checking' } | { state: 'unavailable' }
 
 export function useSpotifyAuth(): SpotifyAuthStatus {
   const extension = useExtension();
+  const integrations = useIntegrationsStatus();
   const present = extension.state === 'present' ? extension.extension : null;
   const enabled = supported(present);
   const query = useQuery({
@@ -59,15 +60,54 @@ export function useSpotifyAuth(): SpotifyAuthStatus {
     });
   }, [present, enabled]);
 
-  if (extension.state === 'checking' || (enabled && query.isPending)) return { state: 'checking' };
-  if (!enabled) return { state: 'unavailable' };
-  return { state: 'ready', auth: query.data ?? SIGNED_OUT };
+  if (enabled && query.data?.signedIn) {
+    return { state: 'ready', auth: query.data };
+  }
+
+  const oauthAccount = integrations.data?.accounts?.spotify;
+  if (oauthAccount?.connected) {
+    const active = !oauthAccount.needsReconnect;
+    return {
+      state: 'ready',
+      auth: {
+        browserSignedIn: true,
+        connected: active,
+        signedIn: active,
+        user: {
+          name: oauthAccount.displayName ?? 'Spotify Listener',
+          avatarUrl: oauthAccount.avatarUrl ?? null,
+        },
+        problem: oauthAccount.needsReconnect ? oauthAccount.lastError ?? 'Reconnect required' : null,
+      },
+    };
+  }
+
+  if (extension.state === 'checking' || (enabled && query.isPending) || integrations.isLoading) {
+    return { state: 'checking' };
+  }
+
+  if (enabled && query.data) {
+    return { state: 'ready', auth: query.data };
+  }
+
+  return { state: 'ready', auth: SIGNED_OUT };
 }
 
-/** True once Spotify requests will be made as the user. */
+/** True once Spotify requests can be made via Extension OR backend OAuth. */
 export function useSpotifySignedIn(): boolean {
   const status = useSpotifyAuth();
   return status.state === 'ready' && status.auth.signedIn;
+}
+
+export function useSpotifyAuthSource(): 'extension' | 'oauth' | 'none' {
+  const extension = useExtension();
+  const integrations = useIntegrationsStatus();
+  const present = extension.state === 'present' ? extension.extension : null;
+  const extState = queryClient.getQueryData<SpotifyAuthState>(spotifyAuthQueryKey);
+  if (supported(present) && extState?.signedIn) return 'extension';
+  const oauth = integrations.data?.accounts?.spotify;
+  if (oauth?.connected && !oauth.needsReconnect) return 'oauth';
+  return 'none';
 }
 
 export function useSetSpotifyConnected() {

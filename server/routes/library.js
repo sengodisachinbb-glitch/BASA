@@ -66,23 +66,51 @@ export function createLibraryRouter() {
     const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 160) : '';
     const description = typeof req.body?.description === 'string' ? req.body.description.trim().slice(0, 1000) : '';
     const artworkUrl = typeof req.body?.artworkUrl === 'string' ? req.body.artworkUrl.trim().slice(0, 1000) : null;
+    const sourceType = ['local', 'spotify', 'youtube'].includes(req.body?.sourceType) ? req.body.sourceType : 'local';
+    const externalId = typeof req.body?.externalId === 'string' && req.body.externalId.trim() ? req.body.externalId.trim().slice(0, 180) : null;
     const tracks = Array.isArray(req.body?.tracks) ? req.body.tracks.map(normalizeTrackInput).filter(Boolean) : [];
     if (!title) {
       return res.status(400).json({ error: 'invalid_title', message: 'Playlist title is required' });
+    }
+    if (sourceType !== 'local' && externalId) {
+      const existingPl = await one(
+        'SELECT * FROM playlists WHERE user_id = ? AND source_type = ? AND external_id = ?',
+        [req.user.id, sourceType, externalId],
+      );
+      if (existingPl) {
+        return res.status(200).json({
+          playlist: {
+            id: existingPl.id,
+            title: existingPl.title,
+            description: existingPl.description,
+            artworkUrl: existingPl.artwork_url,
+            isPinned: !!existingPl.is_pinned,
+            sourceType: existingPl.source_type,
+            externalId: existingPl.external_id,
+            trackCount: tracks.length,
+            createdAt: existingPl.created_at,
+            updatedAt: existingPl.updated_at,
+          },
+          deduplicated: true,
+        });
+      }
     }
     const id = `pl-${uuidv4().slice(0, 12)}`;
     const now = Date.now();
     const cover = artworkUrl || tracks[0]?.thumbnail || null;
     await run(
       `INSERT INTO playlists (id, user_id, title, description, artwork_url, is_pinned, source_type, external_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 0, 'local', NULL, ?, ?)`,
-      [id, req.user.id, title, description, cover, now, now],
+       VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+      [id, req.user.id, title, description, cover, sourceType, externalId, now, now],
     );
-    for (let i = 0; i < tracks.length; i++) {
-      const t = tracks[i];
+    const seen = new Set();
+    let pos = 0;
+    for (const t of tracks) {
+      if (seen.has(t.videoId)) continue;
+      seen.add(t.videoId);
       await run(
         'INSERT INTO playlist_tracks (id, playlist_id, position, video_id, track_json, added_at) VALUES (?, ?, ?, ?, ?, ?)',
-        [uuidv4(), id, i, t.videoId, JSON.stringify(t), now],
+        [uuidv4(), id, pos++, t.videoId, JSON.stringify(t), now],
       );
     }
     res.status(201).json({
@@ -92,9 +120,71 @@ export function createLibraryRouter() {
         description,
         artworkUrl: cover,
         isPinned: false,
-        sourceType: 'local',
-        trackCount: tracks.length,
+        sourceType,
+        externalId,
+        trackCount: pos,
         createdAt: now,
+        updatedAt: now,
+      },
+    });
+  });
+
+  // Upsert & refresh an imported external playlist (Spotify / YouTube) cleanly without duplicating playlists
+  router.post('/playlists/sync', async (req, res) => {
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 160) : '';
+    const description = typeof req.body?.description === 'string' ? req.body.description.trim().slice(0, 1000) : '';
+    const artworkUrl = typeof req.body?.artworkUrl === 'string' ? req.body.artworkUrl.trim().slice(0, 1000) : null;
+    const sourceType = req.body?.sourceType === 'spotify' ? 'spotify' : req.body?.sourceType === 'youtube' ? 'youtube' : null;
+    const externalId = typeof req.body?.externalId === 'string' ? req.body.externalId.trim().slice(0, 180) : '';
+    const tracks = Array.isArray(req.body?.tracks) ? req.body.tracks.map(normalizeTrackInput).filter(Boolean) : [];
+    if (!title || !sourceType || !externalId) {
+      return res.status(400).json({ error: 'invalid_sync_payload', message: 'title, sourceType, and externalId are required' });
+    }
+    const existing = await one(
+      'SELECT * FROM playlists WHERE user_id = ? AND source_type = ? AND external_id = ?',
+      [req.user.id, sourceType, externalId],
+    );
+    const now = Date.now();
+    const cover = artworkUrl || tracks[0]?.thumbnail || existing?.artwork_url || null;
+    const id = existing ? existing.id : `pl-${uuidv4().slice(0, 12)}`;
+    if (existing) {
+      await run(
+        'UPDATE playlists SET title = ?, description = ?, artwork_url = ?, updated_at = ? WHERE id = ? AND user_id = ?',
+        [title, description, cover, now, id, req.user.id],
+      );
+      await run('DELETE FROM playlist_tracks WHERE playlist_id = ?', [id]);
+    } else {
+      await run(
+        `INSERT INTO playlists (id, user_id, title, description, artwork_url, is_pinned, source_type, external_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+        [id, req.user.id, title, description, cover, sourceType, externalId, now, now],
+      );
+    }
+    const seen = new Set();
+    let pos = 0;
+    for (const t of tracks) {
+      if (seen.has(t.videoId)) continue;
+      seen.add(t.videoId);
+      await run(
+        'INSERT INTO playlist_tracks (id, playlist_id, position, video_id, track_json, added_at) VALUES (?, ?, ?, ?, ?, ?)',
+        [uuidv4(), id, pos++, t.videoId, JSON.stringify(t), now],
+      );
+    }
+    res.status(existing ? 200 : 201).json({
+      ok: true,
+      created: !existing,
+      updated: !!existing,
+      syncedCount: pos,
+      playlist: {
+        id,
+        title,
+        description,
+        artworkUrl: cover,
+        isPinned: existing ? !!existing.is_pinned : false,
+        sourceType,
+        externalId,
+        trackCount: pos,
+        createdAt: existing ? existing.created_at : now,
         updatedAt: now,
       },
     });
@@ -264,6 +354,25 @@ export function createLibraryRouter() {
       [req.user.id, videoId, JSON.stringify(track), now],
     );
     res.json({ ok: true, videoId, liked: true });
+  });
+
+  router.post('/likes/batch', async (req, res) => {
+    const rawTracks = Array.isArray(req.body?.tracks) ? req.body.tracks : [];
+    const normalized = rawTracks.map(normalizeTrackInput).filter(Boolean);
+    if (!normalized.length) return res.json({ ok: true, added: 0 });
+    const now = Date.now();
+    let added = 0;
+    for (let i = 0; i < normalized.length; i++) {
+      const track = normalized[i];
+      const existing = await one('SELECT video_id FROM liked_tracks WHERE user_id = ? AND video_id = ?', [req.user.id, track.videoId]);
+      if (existing) continue;
+      await run(
+        'INSERT INTO liked_tracks (user_id, video_id, track_json, liked_at) VALUES (?, ?, ?, ?)',
+        [req.user.id, track.videoId, JSON.stringify(track), now - i],
+      );
+      added++;
+    }
+    res.json({ ok: true, added, totalInput: normalized.length });
   });
 
   // ---- Saved Collections (Albums / External Playlists) ------------------------

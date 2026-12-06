@@ -158,9 +158,38 @@ export async function fetchPlaylist(id: string): Promise<{ page: PlaylistPage; m
     return { page, more: null };
   }
 
-  const yt = await getMusicClient();
-  const playlist = await yt.music.getPlaylist(id);
-  return { page: mapPlaylist(id, playlist), more: playlistTracks(playlist).next };
+  try {
+    const yt = await getMusicClient();
+    const playlist = await yt.music.getPlaylist(id);
+    return { page: mapPlaylist(id, playlist), more: playlistTracks(playlist).next };
+  } catch (err) {
+    // Fallback for private/unlisted Google OAuth playlists accessed directly from Library
+    const rawId = id.replace(/^VL/, '');
+    try {
+      const [{ tracks }, googleData] = await Promise.all([
+        apiFetch<{ playlistId: string; tracks: Track[] }>(`/api/integrations/google/playlists/${encodeURIComponent(rawId)}/tracks`),
+        apiFetch<{ playlists?: { id: string; title: string; description?: string; artworkUrl: string | null }[] }>('/api/integrations/google/library').catch(
+          () => ({ playlists: [] }),
+        ),
+      ]);
+      const info = googleData.playlists?.find((p) => p.id === rawId);
+      const page: PlaylistPage = {
+        id,
+        title: info?.title || 'YouTube Playlist',
+        subtitle: 'YouTube Music • Connected Account',
+        meta: `${tracks.length} songs`,
+        description: info?.description || null,
+        thumbnail: info?.artworkUrl || tracks[0]?.thumbnail || null,
+        artists: [{ name: 'YouTube Music', id: null }],
+        explicit: false,
+        library: null,
+        tracks,
+      };
+      return { page, more: null };
+    } catch {
+      throw err;
+    }
+  }
 }
 
 export async function fetchBrowse({ browseId, params }: BrowseLink): Promise<BrowsePage> {
@@ -249,11 +278,26 @@ export async function fetchLibrary(section: LibrarySection): Promise<Paged<Brows
   }
   if (section === 'playlists') {
     const [{ playlists }, googleData] = await Promise.all([
-      apiFetch<{ playlists: { id: string; title: string; artworkUrl: string | null; trackCount: number }[] }>('/api/library/playlists'),
-      apiFetch<{ playlists?: { id: string; title: string; artworkUrl: string | null; trackCount: number }[] }>('/api/integrations/google/library').catch(() => ({ playlists: [] })),
+      apiFetch<{
+        playlists: {
+          id: string;
+          title: string;
+          artworkUrl: string | null;
+          trackCount: number;
+          sourceType?: string;
+          externalId?: string | null;
+        }[];
+      }>('/api/library/playlists'),
+      apiFetch<{
+        playlists?: { id: string; browseId?: string; title: string; artworkUrl: string | null; trackCount: number }[];
+      }>('/api/integrations/google/library').catch(() => ({ playlists: [] })),
     ]);
-    const merged = [...playlists, ...(googleData.playlists || [])];
-    const grid: MusicItem[] = merged.map((p) => ({
+    const importedYoutubeIds = new Set(
+      playlists
+        .filter((p) => p.sourceType === 'youtube' && p.externalId)
+        .map((p) => p.externalId!),
+    );
+    const localItems: MusicItem[] = playlists.map((p) => ({
       id: p.id,
       kind: 'playlist',
       title: p.title,
@@ -263,9 +307,28 @@ export async function fetchLibrary(section: LibrarySection): Promise<Paged<Brows
       explicit: false,
       thumbnail: p.artworkUrl,
       wide: false,
-      subtitle: `${p.trackCount ?? 0} songs`,
+      subtitle:
+        p.sourceType === 'spotify'
+          ? `Spotify · ${p.trackCount ?? 0} songs`
+          : p.sourceType === 'youtube'
+            ? `YouTube · ${p.trackCount ?? 0} songs`
+            : `${p.trackCount ?? 0} songs`,
     }));
-    return { data: { title, shelves: [], grid, tracks: [] }, next: null };
+    const googleItems: MusicItem[] = (googleData.playlists || [])
+      .filter((g) => !importedYoutubeIds.has(g.id))
+      .map((p) => ({
+        id: p.browseId || `VL${p.id}`,
+        kind: 'playlist',
+        title: p.title,
+        artists: [],
+        album: null,
+        durationSec: null,
+        explicit: false,
+        thumbnail: p.artworkUrl,
+        wide: false,
+        subtitle: `YouTube Account · ${p.trackCount ?? 0} songs`,
+      }));
+    return { data: { title, shelves: [], grid: [...localItems, ...googleItems], tracks: [] }, next: null };
   }
   if (section === 'albums') {
     const { items } = await apiFetch<{ items: MusicItem[] }>('/api/library/collections');

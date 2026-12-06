@@ -1,7 +1,7 @@
 import { openDB, type IDBPDatabase } from 'idb';
 import type { Track } from '@/data/music/types';
 import { useAppSettings, type AudioQualityTier } from '@/state/appSettings';
-import { apiUrl } from './runtimeUrls';
+import { apiUrl, getSessionToken } from './runtimeUrls';
 
 export interface OfflineTrackEntry {
   videoId: string;
@@ -85,9 +85,12 @@ const OFFLINE_CHUNK_BYTES = 1024 * 1024; // Bounded Range chunks bypass YouTube 
 
 async function fetchChunkedOfflineAudio(streamPath: string): Promise<{ blob: Blob; mimeType: string }> {
   const url = apiUrl(streamPath);
+  const token = getSessionToken();
+  const buildHeaders = (range: string): Record<string, string> =>
+    token ? { Authorization: `Bearer ${token}`, Range: range } : { Range: range };
   const first = await fetch(url, {
     credentials: 'include',
-    headers: { Range: `bytes=0-${OFFLINE_CHUNK_BYTES - 1}` },
+    headers: buildHeaders(`bytes=0-${OFFLINE_CHUNK_BYTES - 1}`),
   });
   if (!first.ok && first.status !== 206) {
     throw new Error(`Failed to cache audio (HTTP ${first.status})`);
@@ -109,7 +112,7 @@ async function fetchChunkedOfflineAudio(streamPath: string): Promise<{ blob: Blo
     const end = Math.min(totalBytes - 1, offset + OFFLINE_CHUNK_BYTES - 1);
     const part = await fetch(url, {
       credentials: 'include',
-      headers: { Range: `bytes=${offset}-${end}` },
+      headers: buildHeaders(`bytes=${offset}-${end}`),
     });
     if (!part.ok && part.status !== 206) {
       throw new Error(`Failed to cache chunk at ${offset} (HTTP ${part.status})`);

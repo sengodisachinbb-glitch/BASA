@@ -13,6 +13,28 @@ export const API_BASE_URL = trimTrailingSlash(import.meta.env.VITE_API_BASE_URL)
 /** Optional dedicated WebSocket origin for Listen Together; defaults to `API_BASE_URL`. */
 export const WS_BASE_URL = trimTrailingSlash(import.meta.env.VITE_WS_BASE_URL) || API_BASE_URL;
 
+const SESSION_TOKEN_KEY = 'basa:session-token';
+
+export function getSessionToken(): string | null {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage.getItem(SESSION_TOKEN_KEY) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setSessionToken(token: string): void {
+  try {
+    if (typeof localStorage !== 'undefined' && token) localStorage.setItem(SESSION_TOKEN_KEY, token);
+  } catch {}
+}
+
+export function clearSessionToken(): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.removeItem(SESSION_TOKEN_KEY);
+  } catch {}
+}
+
 /** Resolves an API or stream path against `VITE_API_BASE_URL` when split-hosted. */
 export function apiUrl(pathOrUrl: string): string {
   if (/^https?:\/\//i.test(pathOrUrl) || pathOrUrl.startsWith('blob:') || pathOrUrl.startsWith('data:')) {

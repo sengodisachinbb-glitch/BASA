@@ -96,8 +96,11 @@ export interface SpotifyAuthState {
 export interface SpotifyPlaylist {
   id: string;
   name: string;
+  description?: string | null;
   owner: string | null;
   imageUrl: string | null;
+  total?: number;
+  isPublic?: boolean | null;
 }
 
 export interface SpotifyTrack {
@@ -109,6 +112,8 @@ export interface SpotifyTrack {
   album: string | null;
   durationMs: number;
   imageUrl: string | null;
+  isrc?: string | null;
+  explicit?: boolean;
 }
 
 /** One page of a Spotify list: `raw` counts the entries before filtering, which is what advances the offset. */

@@ -4,14 +4,16 @@ import { MdOutlineExtension } from 'react-icons/md';
 import { SiApplemusic, SiDiscord, SiSpotify, SiYoutubemusic } from 'react-icons/si';
 import { PageHeader } from '@/components/PageHeader';
 import { PrefetchLink } from '@/components/PrefetchLink';
+import { getProviderConnectionState, providerStateLabel, useIntegrationsStatus } from '@/data/integrations';
 import { useDiscord } from '@/extension/useDiscord';
 import { useExtension } from '@/extension/useExtension';
-import { BasaExtraSettingsSections } from './SettingsExtraSections';
+import { useSpotifyAuth } from '@/extension/useSpotifyAuth';
 import { useYtAuth } from '@/extension/useYtAuth';
 import { useParty } from '@/party/useParty';
 import { useHistorySettings } from '@/playback/historyReporting';
 import { usePlayer } from '@/state/player';
-import { AppleMusicIntegration, AppleMusicToggles, CanvasToggle, DiscordIntegration, LyricSourcesAccess, SpotifyIntegration, Toggle } from './IntegrationSettings';
+import { AppleMusicIntegration, AppleMusicToggles, CanvasToggle, LyricSourcesAccess, Toggle } from './IntegrationSettings';
+import { BasaExtraSettingsSections } from './SettingsExtraSections';
 import { settingsUi } from './settingsStyles';
 
 const LyricsSettings = lazy(() => import('@/shell/LyricsSettings').then((m) => ({ default: m.LyricsSettings })));
@@ -39,22 +41,15 @@ function LinkRow({ to, icon, title, value }: { to: string; icon?: ReactNode; tit
   );
 }
 
-function youtubeText(auth: ReturnType<typeof useYtAuth>): string {
-  if (auth.state === 'checking') return 'Checking…';
-  if (auth.state === 'unavailable') return 'Needs the extension';
-  const { browserSignedIn, connected, active } = auth.auth;
-  if (!browserSignedIn) return 'Not signed in';
-  if (!connected) return 'Disconnected';
-  return active ? active.name : 'Signed in';
-}
-
 /**
- * Settings (SettingsSheet on the phone): the account and its integrations,
- * Listen Together, playback and lyrics, in the same grouped rows.
+ * Settings: Account & Integrations (Google/YouTube Music, Spotify, Discord,
+ * optional Companion Extension), Listen Together, playback, audio & lyrics.
  */
 export default function SettingsPage() {
   const extension = useExtension();
+  const integrations = useIntegrationsStatus();
   const yt = useYtAuth();
+  const spotifyAuth = useSpotifyAuth();
   const discord = useDiscord();
   const party = useParty();
   const autoplay = usePlayer((s) => s.autoplay);
@@ -64,6 +59,22 @@ export default function SettingsPage() {
   const { setAutoplay, setCrossfade } = usePlayer.getState();
   const [lyrics, setLyrics] = useState(false);
   const present = extension.state === 'present';
+  const canShareHistory = present && extension.extension.info.capabilities.includes('yt.stats');
+
+  const googleState = getProviderConnectionState(integrations.data, integrations.isLoading, 'google');
+  const googleAccount = integrations.data?.accounts?.google ?? null;
+  let youtubeValue = providerStateLabel(googleState, googleAccount);
+  if (yt.state === 'ready' && yt.auth.connected && yt.auth.active) {
+    youtubeValue = `Connected · ${yt.auth.active.name}`;
+  }
+
+  const spotifyState = getProviderConnectionState(integrations.data, integrations.isLoading, 'spotify');
+  const spotifyAccount = integrations.data?.accounts?.spotify ?? null;
+  let spotifyValue = providerStateLabel(spotifyState, spotifyAccount);
+  if (spotifyAuth.state === 'ready' && spotifyAuth.auth.signedIn && spotifyAuth.auth.user) {
+    spotifyValue = `Connected · ${spotifyAuth.auth.user.name}`;
+  }
+
   const discordText =
     discord.state === 'ready' && discord.discord.connected
       ? discord.discord.enabled
@@ -79,16 +90,18 @@ export default function SettingsPage() {
       <div className={settingsUi.body}>
         <h2 className={settingsUi.sectionHeader}>Account & Integrations</h2>
         <section className={settingsUi.group}>
-          <div className={settingsUi.integration}>
-            <Glyph Icon={SiYoutubemusic} color="#ffffff" ink="#ff0033" />
-            <span className={settingsUi.integrationName}>YouTube Music</span>
-            <span className={settingsUi.value}>{youtubeText(yt)}</span>
-          </div>
-          <div className={settingsUi.integration}>
-            <Glyph Icon={SiSpotify} color="#1ed760" />
-            <span className={settingsUi.integrationName}>Spotify</span>
-            {present ? <SpotifyIntegration /> : <span className={settingsUi.value}>Needs the extension</span>}
-          </div>
+          <LinkRow
+            to="/settings/youtube"
+            icon={<Glyph Icon={SiYoutubemusic} color="#ffffff" ink="#ff0033" />}
+            title="YouTube Music"
+            value={youtubeValue}
+          />
+          <LinkRow
+            to="/spotify"
+            icon={<Glyph Icon={SiSpotify} color="#1ed760" />}
+            title="Spotify"
+            value={spotifyValue}
+          />
           {present && discord.state === 'ready' && discord.discord.available && (
             <LinkRow to="/settings/discord" icon={<Glyph Icon={SiDiscord} color="#5865f2" />} title="Discord" value={discordText} />
           )}
@@ -103,11 +116,12 @@ export default function SettingsPage() {
           <Toggle
             label="Share Listening Activity to YouTube"
             detail={
-              present && !extension.extension.info.capabilities.includes('yt.stats')
-                ? 'Update the BASA companion extension to share: this version can’t send plays to YouTube.'
-                : 'Songs you play here go to your YouTube Music history and shape its recommendations.'
+              canShareHistory
+                ? 'Songs you play here go to your YouTube Music history and shape its recommendations.'
+                : 'Requires the optional BASA Companion Extension with yt.stats capability: YouTube Data API v3 does not expose a write endpoint for watch history.'
             }
-            checked={shareHistory}
+            checked={canShareHistory && shareHistory}
+            disabled={!canShareHistory}
             onChange={setShareHistory}
           />
           <CanvasToggle />
