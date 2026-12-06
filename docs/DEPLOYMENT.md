@@ -56,8 +56,8 @@ Set these under **Project Settings → Environment Variables** before triggering
 Deploy `@basa/server` using one of the included manifests:
 
 - **Render**: Blueprint [`render.yaml`](../render.yaml) (uses a persistent 1 GB disk at `/data`, `npm ci`, `npm start`, health check `/healthz`).
-- **Railway**: Config [`railway.toml`](../railway.toml) (`npm ci`, `npm start`, `/healthz`; attach a Railway Volume mounted at `/data`).
-- **Docker / VPS / Coolify / Fly.io**: [`Dockerfile`](../Dockerfile) (`node:22-alpine`, `/data` volume, `HEALTHCHECK` on `/healthz`).
+- **Railway**: Config [`railway.toml`](../railway.toml) (`builder = "DOCKERFILE"`, `dockerfilePath = "Dockerfile"`, `/healthz`). Attach a Railway Volume (e.g. `basa-backend-basa-data`) mounted at **`/data`**. Note: `Dockerfile` intentionally omits Docker `VOLUME` because Railway forbids `VOLUME` directives and manages persistent mounts via Railway Volumes.
+- **Docker / VPS / Coolify / Fly.io**: [`Dockerfile`](../Dockerfile) (`node:22-alpine`, `/data` persistent directory, `HEALTHCHECK` on `/healthz`).
 
 ### Required Backend Environment Variables
 

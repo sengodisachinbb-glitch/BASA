@@ -229,5 +229,15 @@ describe('BASA 2.0 Unified Backend Integration Suite', () => {
       },
     );
     assert.equal(check.status, 0, `Expected ERR_VERCEL_EPHEMERAL_SQLITE guard, got status=${check.status}: ${check.stderr}`);
+
+    // Validate Dockerfile & Railway deployment constraints (no VOLUME instruction; binds PORT + /data + /healthz)
+    const dockerfile = fs.readFileSync(path.join(projectRoot, 'Dockerfile'), 'utf8');
+    assert.ok(!/^\s*VOLUME\b/im.test(dockerfile), 'Dockerfile must not declare VOLUME (unsupported by Railway)');
+    assert.match(dockerfile, /BASA_DATA_DIR=\/data/);
+    assert.match(dockerfile, /BASA_DB_PATH=\/data\/basa\.db/);
+    assert.match(dockerfile, /npm ci --include=dev/);
+    const railwayToml = fs.readFileSync(path.join(projectRoot, 'railway.toml'), 'utf8');
+    assert.match(railwayToml, /builder\s*=\s*"DOCKERFILE"/);
+    assert.match(railwayToml, /healthcheckPath\s*=\s*"\/healthz"/);
   });
 });

@@ -7,11 +7,11 @@ COPY server/package.json ./server/package.json
 COPY web/app/package.json ./web/app/package.json
 COPY web/shared/package.json ./web/shared/package.json
 
-RUN npm ci
+RUN npm ci --include=dev
 
 COPY . .
 
-RUN npm run build && mkdir -p /data
+RUN npm run build && mkdir -p /data && chmod 755 /data
 
 ENV NODE_ENV=production
 ENV PORT=3000
@@ -19,7 +19,6 @@ ENV BASA_DATA_DIR=/data
 ENV BASA_DB_PATH=/data/basa.db
 ENV JAM_TRUST_PROXY=true
 
-VOLUME ["/data"]
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
